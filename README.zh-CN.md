@@ -1,4 +1,4 @@
-# html-sanitize
+# sanitize
 
 [English](README.md) | 简体中文
 
@@ -21,11 +21,11 @@
 ## 使用示例
 
 ```lin
-import html_sanitize
+import sanitize
 
-let clean = html_sanitize.SanitizeUgc("<p>你好 <a href=\"https://example.com\">世界</a></p><script>alert(1)</script>")
+let clean = sanitize.SanitizeUgc("<p>你好 <a href=\"https://example.com\">世界</a></p><script>alert(1)</script>")
 
-var builder = html_sanitize.PolicyBuilder.New()
+var builder = sanitize.PolicyBuilder.New()
 builder.AllowElements(["p", "strong", "a"])
 builder.AllowAttrsOn("a", ["href"])
 builder.ForceLinkRel("noopener noreferrer nofollow")

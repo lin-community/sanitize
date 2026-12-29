@@ -1,4 +1,4 @@
-# html-sanitize
+# sanitize
 
 English | [简体中文](README.zh-CN.md)
 
@@ -21,11 +21,11 @@ Pure-Lin whitelist HTML sanitizer built on [`lin-community/url`](https://github.
 ## Usage
 
 ```lin
-import html_sanitize
+import sanitize
 
-let clean = html_sanitize.SanitizeUgc("<p>Hello <a href=\"https://example.com\">world</a></p><script>alert(1)</script>")
+let clean = sanitize.SanitizeUgc("<p>Hello <a href=\"https://example.com\">world</a></p><script>alert(1)</script>")
 
-var builder = html_sanitize.PolicyBuilder.New()
+var builder = sanitize.PolicyBuilder.New()
 builder.AllowElements(["p", "strong", "a"])
 builder.AllowAttrsOn("a", ["href"])
 builder.ForceLinkRel("noopener noreferrer nofollow")

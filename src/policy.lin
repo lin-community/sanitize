@@ -1,4 +1,4 @@
-//! Security policies and `PolicyBuilder` for `html-sanitize`.
+//! Security policies and `PolicyBuilder` for `sanitize`.
 
 import bytes
 
