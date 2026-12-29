@@ -1,0 +1,514 @@
+//! Linear-time whitelist HTML sanitizer using `url` for scheme validation.
+
+import bytes
+import url
+
+fun IsTagNameStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fun IsTagNameChar(b: U8) -> Bool {
+	IsTagNameStart(b) || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b':'
+}
+
+fun IsAttrNameChar(b: U8) -> Bool {
+	IsTagNameChar(b) || b == b'.'
+}
+
+fun IsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0Cu8
+}
+
+fun IsVoidElement(tagLower: String) -> Bool {
+	tagLower == "area" || tagLower == "base" || tagLower == "br" || tagLower == "col" ||
+		tagLower == "embed" || tagLower == "hr" || tagLower == "img" || tagLower == "input" ||
+		tagLower == "link" || tagLower == "meta" || tagLower == "param" || tagLower == "source" ||
+		tagLower == "track" || tagLower == "wbr"
+}
+
+fun IsUrlAttr(attrLower: String) -> Bool {
+	attrLower == "href" || attrLower == "src" || attrLower == "cite" || attrLower == "poster" ||
+		attrLower == "action" || attrLower == "formaction" || attrLower == "xlink:href" ||
+		attrLower == "background" || attrLower == "longdesc"
+}
+
+fun HasSafeDataImagePrefix(normLower: String) -> Bool {
+	normLower.StartsWith("data:image/png;base64,") ||
+		normLower.StartsWith("data:image/jpeg;base64,") ||
+		normLower.StartsWith("data:image/jpg;base64,") ||
+		normLower.StartsWith("data:image/gif;base64,") ||
+		normLower.StartsWith("data:image/webp;base64,")
+}
+
+/// Validates and returns a safe URL string, or `Option.None` if blocked.
+fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
+	let trimmedRaw = DecodeHtmlEntities(rawVal)
+	let norm = NormalizeForUrlCheck(rawVal)
+	if norm.Len() == 0 {
+		return .None
+	}
+	// Block any backslash obfuscation before authority/scheme checks.
+	if norm.StartsWith(#"\\"#) {
+		return .None
+	}
+	// Find whether a scheme separator ':' appears before '/', '?', '#'.
+	var hasColon = false
+	var i = 0
+	let nn = norm.Len()
+	for i < nn {
+		let b = norm.ByteAt(i)
+		if b == b':' {
+			hasColon = true
+			break
+		}
+		if b == b'/' || b == b'?' || b == b'#' {
+			break
+		}
+		i += 1
+	}
+	if hasColon {
+		if norm.StartsWith("data:") {
+			if policy.allowDataImages && HasSafeDataImagePrefix(norm) {
+				let tn = trimmedRaw.Len()
+				var start = 0
+				for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
+					start += 1
+				}
+				var end = tn
+				for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
+					end -= 1
+				}
+				let clean = trimmedRaw[start..end]
+				var k = 0
+				for k < clean.Len() {
+					let cb = clean.ByteAt(k)
+					if cb < 0x20u8 || cb == 0x7Fu8 {
+						return .None
+					}
+					k += 1
+				}
+				return .Some(clean)
+			}
+			return .None
+		}
+		// Parse normalized URL through `lin-community/url` to verify scheme structure.
+		match url.Parse(norm) {
+			.Ok(parsed) => {
+				let scheme = bytes.AsciiLower(parsed.scheme)
+				if scheme.Len() == 0 || !policy.IsSchemeAllowed(scheme) {
+					return .None
+				}
+				// Re-check original decoded string has no control characters before emitting.
+				var k = 0
+				let tn = trimmedRaw.Len()
+				var start = 0
+				for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
+					start += 1
+				}
+				var end = tn
+				for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
+					end -= 1
+				}
+				let clean = trimmedRaw[start..end]
+				for k < clean.Len() {
+					let cb = clean.ByteAt(k)
+					if cb < 0x20u8 || cb == 0x7Fu8 {
+						return .None
+					}
+					k += 1
+				}
+				return .Some(clean)
+			}
+			.Err(_) => return .None
+		}
+	}
+	// No scheme present: relative URL or fragment.
+	if !policy.allowRelativeUrls {
+		return .None
+	}
+	// Reject protocol-relative URLs with whitespace/control chars or empty authority bypass.
+	var k = 0
+	let tn = trimmedRaw.Len()
+	var start = 0
+	for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
+		start += 1
+	}
+	var end = tn
+	for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
+		end -= 1
+	}
+	let clean = trimmedRaw[start..end]
+	if clean.Len() == 0 {
+		return .None
+	}
+	for k < clean.Len() {
+		let cb = clean.ByteAt(k)
+		if cb < 0x20u8 || cb == 0x7Fu8 {
+			return .None
+		}
+		k += 1
+	}
+	.Some(clean)
+}
+
+fun FindCommentEnd(html: String, startPos: I64) -> I64 {
+	let n = html.Len()
+	var i = startPos
+	for i + 2 < n {
+		if html.ByteAt(i) == b'-' && html.ByteAt(i + 1) == b'-' && html.ByteAt(i + 2) == b'>' {
+			return i + 3
+		}
+		i += 1
+	}
+	n
+}
+
+fun FindCdataEnd(html: String, startPos: I64) -> I64 {
+	let n = html.Len()
+	var i = startPos
+	for i + 2 < n {
+		if html.ByteAt(i) == b']' && html.ByteAt(i + 1) == b']' && html.ByteAt(i + 2) == b'>' {
+			return i + 3
+		}
+		i += 1
+	}
+	n
+}
+
+fun FindGtOutsideQuotes(html: String, startPos: I64) -> I64 {
+	let n = html.Len()
+	var i = startPos
+	var quote: U8 = 0u8
+	for i < n {
+		let b = html.ByteAt(i)
+		if quote != 0u8 {
+			if b == quote {
+				quote = 0u8
+			}
+		} else {
+			if b == b'"' || b == b'\'' {
+				quote = b
+			} else if b == b'>' {
+				return i
+			}
+		}
+		i += 1
+	}
+	n
+}
+
+struct ParsedAttr {
+	name: String
+	value: String
+	hasValue: Bool
+}
+
+fun ParseTagAttrs(raw: String) -> List[ParsedAttr] {
+	let attrs: List[ParsedAttr] = []
+	let n = raw.Len()
+	var i = 0
+	for i < n && attrs.Len() < MAX_ATTRS_PER_TAG {
+		for i < n && (IsSpace(raw.ByteAt(i)) || raw.ByteAt(i) == b'/') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let nameStart = i
+		for i < n && IsAttrNameChar(raw.ByteAt(i)) {
+			i += 1
+		}
+		if i == nameStart {
+			i += 1
+			continue
+		}
+		let nameLower = bytes.AsciiLower(raw[nameStart..i])
+		for i < n && IsSpace(raw.ByteAt(i)) {
+			i += 1
+		}
+		var value = ""
+		var hasValue = false
+		if i < n && raw.ByteAt(i) == b'=' {
+			hasValue = true
+			i += 1
+			for i < n && IsSpace(raw.ByteAt(i)) {
+				i += 1
+			}
+			if i < n && (raw.ByteAt(i) == b'"' || raw.ByteAt(i) == b'\'') {
+				let q = raw.ByteAt(i)
+				i += 1
+				let valStart = i
+				for i < n && raw.ByteAt(i) != q {
+					i += 1
+				}
+				let valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+					valStart + MAX_ATTR_VALUE_BYTES
+				} else {
+					i
+				}
+				value = raw[valStart..valEnd]
+				if i < n {
+					i += 1
+				}
+			} else {
+				let valStart = i
+				for i < n && !IsSpace(raw.ByteAt(i)) {
+					i += 1
+				}
+				let valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+					valStart + MAX_ATTR_VALUE_BYTES
+				} else {
+					i
+				}
+				value = raw[valStart..valEnd]
+			}
+		}
+		attrs.Push(ParsedAttr{ name: nameLower; value: value; hasValue: hasValue })
+	}
+	attrs
+}
+
+fun StackContains(stack: List[String], tagLower: String) -> I64 {
+	var i = stack.Len() - 1
+	for i >= 0 {
+		if let .Some(t) = stack.Get(i) {
+			if t == tagLower {
+				return i
+			}
+		}
+		i -= 1
+	}
+	-1
+}
+
+fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
+	let n = html.Len()
+	if n > policy.maxInputBytes {
+		return .Err(SanitizeError.New(.InputTooLarge, "input length ${n} exceeds maxInputBytes ${policy.maxInputBytes}"))
+	}
+	if n == 0 {
+		return .Ok("")
+	}
+	let out = StringBuilder.New()
+	let openTags: List[String] = []
+	var skipTag = ""
+	var skipDepth: I64 = 0
+	var i = 0
+
+	for i < n {
+		let b = html.ByteAt(i)
+		if b != b'<' {
+			if skipDepth == 0 {
+				if b == b'&' {
+					out.Append("&amp;")
+				} else if b == b'>' {
+					out.Append("&gt;")
+				} else if b == b'"' {
+					out.Append("&quot;")
+				} else if b == b'\'' {
+					out.Append("&#39;")
+				} else {
+					out.AppendByte(b)
+				}
+			}
+			i += 1
+			continue
+		}
+
+		// Handle HTML comments <!-- ... -->
+		if i + 3 < n && html.ByteAt(i + 1) == b'!' && html.ByteAt(i + 2) == b'-' && html.ByteAt(i + 3) == b'-' {
+			i = FindCommentEnd(html, i + 4)
+			continue
+		}
+
+		// Handle CDATA sections <![CDATA[ ... ]]>
+		if i + 8 < n && html[i..i + 9] == "<![CDATA[" {
+			i = FindCdataEnd(html, i + 9)
+			continue
+		}
+
+		// Handle declarations / processing instructions <!...> and <?...>
+		if i + 1 < n && (html.ByteAt(i + 1) == b'!' || html.ByteAt(i + 1) == b'?') {
+			let gt = FindGtOutsideQuotes(html, i + 2)
+			i = if gt < n { gt + 1 } else { n }
+			continue
+		}
+
+		// Check closing tag </name>
+		if i + 1 < n && html.ByteAt(i + 1) == b'/' {
+			var j = i + 2
+			for j < n && IsSpace(html.ByteAt(j)) {
+				j += 1
+			}
+			let nameStart = j
+			for j < n && IsTagNameChar(html.ByteAt(j)) {
+				j += 1
+			}
+			let gt = FindGtOutsideQuotes(html, j)
+			if j == nameStart {
+				i = if gt < n { gt + 1 } else { n }
+				continue
+			}
+			let tagLower = bytes.AsciiLower(html[nameStart..j])
+			i = if gt < n { gt + 1 } else { n }
+
+			if skipDepth > 0 {
+				if tagLower == skipTag {
+					skipDepth -= 1
+					if skipDepth == 0 {
+						skipTag = ""
+					}
+				}
+				continue
+			}
+
+			if policy.IsTagAllowed(tagLower) && !IsVoidElement(tagLower) {
+				let idx = StackContains(openTags, tagLower)
+				if idx >= 0 {
+					for openTags.Len() > idx {
+						if let .Some(popped) = openTags.Pop() {
+							out.Append("</")
+							out.Append(popped)
+							out.AppendByte(b'>')
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Opening tag <name ...>
+		if i + 1 < n && IsTagNameStart(html.ByteAt(i + 1)) {
+			var j = i + 1
+			let nameStart = j
+			for j < n && IsTagNameChar(html.ByteAt(j)) {
+				j += 1
+			}
+			let tagLower = bytes.AsciiLower(html[nameStart..j])
+			let gt = FindGtOutsideQuotes(html, j)
+			let rawAttrs = if gt > j { html[j..gt] } else { "" }
+			let selfClosing = gt > j && html.ByteAt(gt - 1) == b'/'
+			i = if gt < n { gt + 1 } else { n }
+
+			// Track nested raw-text/stripped elements.
+			if skipDepth > 0 {
+				if tagLower == skipTag && !selfClosing {
+					skipDepth += 1
+				}
+				continue
+			}
+
+			if policy.ShouldStripContent(tagLower) {
+				if !selfClosing && !IsVoidElement(tagLower) {
+					skipTag = tagLower
+					skipDepth = 1
+				}
+				continue
+			}
+
+			if !policy.IsTagAllowed(tagLower) {
+				continue
+			}
+
+			let isVoid = IsVoidElement(tagLower) || selfClosing
+			if !isVoid && openTags.Len() + 1 > policy.maxDepth {
+				return .Err(SanitizeError.New(.NestingTooDeep, "HTML nesting depth exceeds maxDepth ${policy.maxDepth}"))
+			}
+
+			out.AppendByte(b'<')
+			out.Append(tagLower)
+
+			let parsedAttrs = ParseTagAttrs(rawAttrs)
+			var relWritten = false
+			var ai = 0
+			for ai < parsedAttrs.Len() {
+				if let .Some(attr) = parsedAttrs.Get(ai) {
+					if !policy.IsAttrAllowed(tagLower, attr.name) {
+						ai += 1
+						continue
+					}
+					if tagLower == "a" && attr.name == "rel" && policy.forceLinkRel.Len() > 0 {
+						ai += 1
+						continue
+					}
+					if attr.name == "style" {
+						let safeCss = SanitizeCssStyle(attr.value)
+						if safeCss.Len() > 0 {
+							out.Append(" style=\"")
+							out.Append(EscapeAttr(safeCss))
+							out.AppendByte(b'"')
+						}
+						ai += 1
+						continue
+					}
+					if IsUrlAttr(attr.name) {
+						if let .Some(safeUrl) = SanitizeUrlAttr(policy, attr.value) {
+							out.AppendByte(b' ')
+							out.Append(attr.name)
+							out.Append("=\"")
+							out.Append(EscapeAttr(safeUrl))
+							out.AppendByte(b'"')
+						}
+						ai += 1
+						continue
+					}
+					out.AppendByte(b' ')
+					out.Append(attr.name)
+					if attr.hasValue {
+						out.Append("=\"")
+						out.Append(EscapeAttr(DecodeHtmlEntities(attr.value)))
+						out.AppendByte(b'"')
+					}
+					if attr.name == "rel" {
+						relWritten = true
+					}
+				}
+				ai += 1
+			}
+
+			if tagLower == "a" && policy.forceLinkRel.Len() > 0 && !relWritten {
+				out.Append(" rel=\"")
+				out.Append(EscapeAttr(policy.forceLinkRel))
+				out.AppendByte(b'"')
+			}
+
+			out.AppendByte(b'>')
+			if !isVoid {
+				openTags.Push(tagLower)
+			}
+			continue
+		}
+
+		// Bare '<' not starting a valid tag: escape safely.
+		if skipDepth == 0 {
+			out.Append("&lt;")
+		}
+		i += 1
+	}
+
+	// Balance any unclosed open tags in LIFO order.
+	for openTags.Len() > 0 {
+		if let .Some(popped) = openTags.Pop() {
+			out.Append("</")
+			out.Append(popped)
+			out.AppendByte(b'>')
+		}
+	}
+
+	.Ok(out.Build())
+}
+
+/// Convenience helper that sanitizes with `StrictPolicy()`.
+pub fun SanitizeStrict(html: String) -> String {
+	StrictPolicy().Sanitize(html)
+}
+
+/// Convenience helper that sanitizes with `UgcPolicy()`.
+pub fun SanitizeUgc(html: String) -> String {
+	UgcPolicy().Sanitize(html)
+}
+
+/// Convenience helper that sanitizes with `RichTextPolicy()`.
+pub fun SanitizeRichText(html: String) -> String {
+	RichTextPolicy().Sanitize(html)
+}

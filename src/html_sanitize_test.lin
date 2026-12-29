@@ -1,0 +1,149 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestStrictPolicyStripsAllTagsAndScripts(t: ^testing.Test) {
+	let input = "<p>Hello <b>World</b></p><script>alert('xss')</script><style>body{display:none}</style>"
+	let got = SanitizeStrict(input)
+	t.Equal(got, "Hello World")
+}
+
+@Test
+fun TestOwaspXssEvasionPayloads(t: ^testing.Test) {
+	let ugc = UgcPolicy()
+
+	// Mixed case script and event handler
+	t.Equal(ugc.Sanitize(#"<ScRiPt>alert(1)</ScRiPt><p onclick="alert(2)">ok</p>"#), "<p>ok</p>")
+
+	// Control-char and whitespace obfuscated javascript: scheme
+	t.Equal(
+		ugc.Sanitize("<a href=\"java\tscript:alert(1)\">click</a>"),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="java\#nscript:alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="  javascript:alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+
+	// Decimal, hex, and double-encoded HTML entities in scheme
+	t.Equal(
+		ugc.Sanitize(#"<a href="&#106;avascript:alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="&#x6A;avascript:alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="&amp;#106;avascript:alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="javascript&#58;alert(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="vbscript:msgbox(1)">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+	t.Equal(
+		ugc.Sanitize(#"<a href="data:text/html,<script>alert(1)</script>">click</a>"#),
+		#"<a rel="noopener noreferrer nofollow">click</a>"#,
+	)
+
+	// Dangerous container elements stripped with their content
+	t.Equal(ugc.Sanitize("<svg><script>alert(1)</script><circle r=10/></svg><p>safe</p>"), "<p>safe</p>")
+	t.Equal(ugc.Sanitize("<math><mtext>evil</mtext></math><span>ok</span>"), "<span>ok</span>")
+	t.Equal(ugc.Sanitize(#"<iframe src="https://evil.test">fallback</iframe><b>hi</b>"#), "<b>hi</b>")
+	t.Equal(ugc.Sanitize(#"<object data="x.swf">no</object><embed src="y.swf"><p>x</p>"#), "<p>x</p>")
+	t.Equal(ugc.Sanitize(#"<form action="/steal"><input name="pw"></form>ok"#), "ok")
+
+	// Comments, CDATA, and mXSS noscript breakout
+	t.Equal(ugc.Sanitize("<!-- <script>alert(1)</script> -->hello"), "hello")
+	t.Equal(ugc.Sanitize("<![CDATA[<script>alert(1)</script>]]>hi"), "hi")
+	t.Equal(ugc.Sanitize(#"<noscript><p title="</noscript><img src=x onerror=alert(1)>">x</noscript>ok"#), "ok")
+
+	// Nested script tags
+	t.Equal(ugc.Sanitize("<script><script>evil()</script>still evil</script>clean"), "clean")
+}
+
+@Test
+fun TestUgcSafeRoundtripAndRelEnforcement(t: ^testing.Test) {
+	let input = #"<p>Read <a href="https://example.com/docs?a=1&b=2" title="Docs" rel="opener">here</a>.</p>"#
+	let got = SanitizeUgc(input)
+	t.Equal(
+		got,
+		#"<p>Read <a href="https://example.com/docs?a=1&amp;b=2" title="Docs" rel="noopener noreferrer nofollow">here</a>.</p>"#,
+	)
+	// Relative URL preserved
+	t.Equal(
+		SanitizeUgc(#"<a href="/guide/start">guide</a>"#),
+		#"<a href="/guide/start" rel="noopener noreferrer nofollow">guide</a>"#,
+	)
+	// Unclosed tags balanced LIFO
+	t.Equal(SanitizeUgc("<p><b>hello"), "<p><b>hello</b></p>")
+}
+
+@Test
+fun TestRichTextTablesImagesAndCssSubset(t: ^testing.Test) {
+	let safe = #"<table><tr><td align="center" style="color: red; text-align: center">cell</td></tr></table><img src="https://cdn.example.com/a.png" alt="pic" onerror="alert(1)">"#
+	let got = SanitizeRichText(safe)
+	t.Equal(
+		got,
+		#"<table><tr><td align="center" style="color: red; text-align: center">cell</td></tr></table><img src="https://cdn.example.com/a.png" alt="pic">"#,
+	)
+	// Dangerous CSS declarations stripped
+	let badCss = #"<p style="color: blue; background-image: url(javascript:alert(1)); width: expression(alert(1))">txt</p>"#
+	t.Equal(SanitizeRichText(badCss), #"<p style="color: blue">txt</p>"#)
+	// data:image/svg+xml blocked even in RichText
+	t.Equal(SanitizeRichText(#"<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="bad">"#), #"<img alt="bad">"#)
+}
+
+@Test
+fun TestCustomPolicyBuilder(t: ^testing.Test) {
+	var b = PolicyBuilder.New()
+	b.AllowElements(["span", "img"])
+	b.AllowAttrsOn("img", ["src", "alt"])
+	b.AllowDataImages(true)
+	b.AllowRelativeUrls(false)
+	let p = b.Build()
+
+	t.Equal(p.Sanitize(#"<img src="/local.png" alt="x">"#), #"<img alt="x">"#)
+	t.Equal(
+		p.Sanitize(#"<img src="data:image/png;base64,AAAA" alt="ok">"#),
+		#"<img src="data:image/png;base64,AAAA" alt="ok">"#,
+	)
+	t.Equal(p.Sanitize(#"<img src="data:image/svg+xml;base64,AAAA" alt="no">"#), #"<img alt="no">"#)
+}
+
+@Test
+fun TestDepthAndSizeBombCaps(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < MAX_HTML_DEPTH + 10 {
+		sb.Append("<div>")
+		i += 1
+	}
+	sb.Append("deep")
+	let deepHtml = sb.Build()
+
+	let p = RichTextPolicy()
+	match p.SanitizeChecked(deepHtml) {
+		.Ok(_) => t.Fail("expected NestingTooDeep error")
+		.Err(e) => t.Equal(e.kind.Name(), "NestingTooDeep")
+	}
+
+	var smallBuilder = PolicyBuilder.New()
+	smallBuilder.AllowElements(["p"])
+	smallBuilder.MaxInputBytes(16)
+	let small = smallBuilder.Build()
+	match small.SanitizeChecked("<p>this payload is definitely longer than sixteen bytes</p>") {
+		.Ok(_) => t.Fail("expected InputTooLarge error")
+		.Err(e) => t.Equal(e.kind.Name(), "InputTooLarge")
+	}
+}

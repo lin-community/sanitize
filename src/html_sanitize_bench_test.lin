@@ -1,0 +1,25 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSanitizeUgcArticle(b: ^testing.Bench) {
+	let policy = UgcPolicy()
+	let sample = #"<p>Welcome to <strong>Lin</strong>! Read <a href="https://example.com/docs">docs</a>.</p><script>alert(1)</script><ul><li>Fast</li><li>Safe</li></ul>"#
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		let out = policy.Sanitize(sample)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchSanitizeRichTextTable(b: ^testing.Bench) {
+	let policy = RichTextPolicy()
+	let sample = #"<table><thead><tr><th>Name</th><th>Score</th></tr></thead><tbody><tr><td style="color: green">Alice</td><td style="text-align: right">98</td></tr><tr><td>Bob</td><td style="width: expression(alert(1))">95</td></tr></tbody></table>"#
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		let out = policy.Sanitize(sample)
+		b.Keep(out.Len())
+	}
+}

@@ -1,0 +1,393 @@
+//! Security policies and `PolicyBuilder` for `html-sanitize`.
+
+import bytes
+
+/// Default maximum accepted HTML input length in bytes (1 MiB).
+pub const MAX_INPUT_BYTES: I64 = 1048576
+
+/// Default maximum allowed HTML element nesting depth.
+pub const MAX_HTML_DEPTH: I64 = 64
+
+/// Maximum number of attributes parsed per opening tag.
+pub const MAX_ATTRS_PER_TAG: I64 = 64
+
+/// Maximum length of a single attribute value in bytes.
+pub const MAX_ATTR_VALUE_BYTES: I64 = 4096
+
+/// Error categories returned by `Policy.SanitizeChecked`.
+pub enum SanitizeErrorKind {
+	InputTooLarge
+	NestingTooDeep
+}
+
+def SanitizeErrorKind {
+	pub fun Name(self) -> String {
+		match self {
+			.InputTooLarge => "InputTooLarge"
+			.NestingTooDeep => "NestingTooDeep"
+		}
+	}
+}
+
+/// Structured error returned when HTML input violates policy safety limits.
+pub struct SanitizeError {
+	pub kind: SanitizeErrorKind
+	pub message: String
+}
+
+def SanitizeError {
+	pub fun New(kind: SanitizeErrorKind, message: String) -> SanitizeError {
+		SanitizeError{ kind: kind; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		"${self.kind.Name()}: ${self.message}"
+	}
+}
+
+/// Per-element attribute allowlist entry.
+pub struct TagAttrRule {
+	pub tag: String
+	pub attrs: List[String]
+}
+
+/// Immutable whitelist HTML sanitization policy.
+pub struct Policy {
+	pub allowedTags: List[String]
+	pub stripContentTags: List[String]
+	pub globalAttrs: List[String]
+	pub tagAttrs: List[TagAttrRule]
+	pub allowedSchemes: List[String]
+	pub forceLinkRel: String
+	pub allowRelativeUrls: Bool
+	pub allowDataImages: Bool
+	pub allowSafeStyle: Bool
+	pub maxDepth: I64
+	pub maxInputBytes: I64
+}
+
+fun ListContainsLower(list: List[String], needleLower: String) -> Bool {
+	var i = 0
+	for i < list.Len() {
+		if let .Some(item) = list.Get(i) {
+			if item == needleLower {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun ListAddUniqueLower(list: List[String], raw: String) {
+	let low = bytes.AsciiLower(raw)
+	if low.Len() == 0 {
+		return
+	}
+	if !ListContainsLower(list, low) {
+		list.Push(low)
+	}
+}
+
+fun DefaultStripContentTags() -> List[String] {
+	[
+		"script", "style", "iframe", "object", "embed", "form", "svg", "math", "noscript",
+		"template", "applet", "frame", "frameset", "head", "textarea", "xmp", "noembed", "noframes",
+		"plaintext",
+	]
+}
+
+def Policy {
+	/// Returns `true` if the lowercase element name is permitted.
+	pub fun IsTagAllowed(self, tagLower: String) -> Bool {
+		ListContainsLower(self.allowedTags, tagLower)
+	}
+
+	/// Returns `true` if the element and all content inside it must be discarded.
+	pub fun ShouldStripContent(self, tagLower: String) -> Bool {
+		ListContainsLower(self.stripContentTags, tagLower)
+	}
+
+	/// Returns `true` if `attrLower` is permitted on `tagLower`.
+	pub fun IsAttrAllowed(self, tagLower: String, attrLower: String) -> Bool {
+		// Always block event handler attributes regardless of configuration.
+		if attrLower.Len() >= 2 && attrLower.ByteAt(0) == b'o' && attrLower.ByteAt(1) == b'n' {
+			return false
+		}
+		// Never allow srcdoc, xmlns, or formaction injection vectors.
+		if attrLower == "srcdoc" || attrLower == "xmlns" || attrLower == "formaction" {
+			return false
+		}
+		if attrLower == "style" {
+			return self.allowSafeStyle
+		}
+		if ListContainsLower(self.globalAttrs, attrLower) {
+			return true
+		}
+		var i = 0
+		for i < self.tagAttrs.Len() {
+			if let .Some(rule) = self.tagAttrs.Get(i) {
+				if rule.tag == tagLower {
+					return ListContainsLower(rule.attrs, attrLower)
+				}
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Returns `true` if a lowercase URL scheme is allowed by this policy.
+	pub fun IsSchemeAllowed(self, schemeLower: String) -> Bool {
+		ListContainsLower(self.allowedSchemes, schemeLower)
+	}
+
+	/// Sanitizes `html` using this policy, enforcing input-size and nesting limits gracefully.
+	pub fun Sanitize(self, html: String) -> String {
+		match self.SanitizeChecked(html) {
+			.Ok(clean) => clean
+			.Err(_) => ""
+		}
+	}
+
+	/// Sanitizes `html` and returns a `SanitizeError` if size or depth caps are exceeded.
+	pub fun SanitizeChecked(self, html: String) -> String ! SanitizeError {
+		SanitizeWithPolicy(self, html)
+	}
+}
+
+/// Builder for constructing custom whitelist `Policy` instances.
+pub struct PolicyBuilder {
+	allowedTags: List[String]
+	stripContentTags: List[String]
+	globalAttrs: List[String]
+	tagAttrs: List[TagAttrRule]
+	allowedSchemes: List[String]
+	forceLinkRel: String
+	allowRelativeUrls: Bool
+	allowDataImages: Bool
+	allowSafeStyle: Bool
+	maxDepth: I64
+	maxInputBytes: I64
+}
+
+def PolicyBuilder {
+	/// Creates a new strict builder with dangerous raw-text elements stripped by default.
+	pub fun New() -> PolicyBuilder {
+		PolicyBuilder{
+			allowedTags: []
+			stripContentTags: DefaultStripContentTags()
+			globalAttrs: []
+			tagAttrs: []
+			allowedSchemes: ["http", "https", "mailto"]
+			forceLinkRel: ""
+			allowRelativeUrls: true
+			allowDataImages: false
+			allowSafeStyle: false
+			maxDepth: MAX_HTML_DEPTH
+			maxInputBytes: MAX_INPUT_BYTES
+		}
+	}
+
+	/// Permits the given HTML element names (ASCII case-insensitive).
+	pub fun AllowElements(var self, tags: List[String]) {
+		var i = 0
+		for i < tags.Len() {
+			if let .Some(tag) = tags.Get(i) {
+				let low = bytes.AsciiLower(tag)
+				if low.Len() > 0 && !ListContainsLower(self.stripContentTags, low) {
+					ListAddUniqueLower(self.allowedTags, low)
+				}
+			}
+			i += 1
+		}
+	}
+
+	/// Permits the given global attributes on all allowed elements.
+	pub fun AllowAttrs(var self, attrs: List[String]) {
+		var i = 0
+		for i < attrs.Len() {
+			if let .Some(attr) = attrs.Get(i) {
+				let low = bytes.AsciiLower(attr)
+				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+						low != "srcdoc" && low != "xmlns" {
+					ListAddUniqueLower(self.globalAttrs, low)
+				}
+			}
+			i += 1
+		}
+	}
+
+	/// Permits the given attributes on a specific element name.
+	pub fun AllowAttrsOn(var self, tag: String, attrs: List[String]) {
+		let tagLow = bytes.AsciiLower(tag)
+		if tagLow.Len() == 0 {
+			return
+		}
+		var foundIdx: I64 = -1
+		var i = 0
+		for i < self.tagAttrs.Len() {
+			if let .Some(rule) = self.tagAttrs.Get(i) {
+				if rule.tag == tagLow {
+					foundIdx = i
+					break
+				}
+			}
+			i += 1
+		}
+		if foundIdx < 0 {
+			let list: List[String] = []
+			var j = 0
+			for j < attrs.Len() {
+				if let .Some(attr) = attrs.Get(j) {
+					let low = bytes.AsciiLower(attr)
+					if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+							low != "srcdoc" && low != "xmlns" {
+						ListAddUniqueLower(list, low)
+					}
+				}
+				j += 1
+			}
+			self.tagAttrs.Push(TagAttrRule{ tag: tagLow; attrs: list })
+		} else {
+			if let .Some(rule) = self.tagAttrs.Get(foundIdx) {
+				var j = 0
+				for j < attrs.Len() {
+					if let .Some(attr) = attrs.Get(j) {
+						let low = bytes.AsciiLower(attr)
+						if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+								low != "srcdoc" && low != "xmlns" {
+							ListAddUniqueLower(rule.attrs, low)
+						}
+					}
+					j += 1
+				}
+			}
+		}
+	}
+
+	/// Replaces the allowed URL scheme list (ASCII lowercased).
+	pub fun AllowSchemes(var self, schemes: List[String]) {
+		let next: List[String] = []
+		var i = 0
+		for i < schemes.Len() {
+			if let .Some(s) = schemes.Get(i) {
+				let low = bytes.AsciiLower(s)
+				if low != "javascript" && low != "vbscript" && low != "livescript" && low != "mocha" {
+					ListAddUniqueLower(next, low)
+				}
+			}
+			i += 1
+		}
+		self.allowedSchemes = next
+	}
+
+	/// Controls whether relative URLs (without an explicit scheme) are allowed.
+	pub fun AllowRelativeUrls(var self, allow: Bool) {
+		self.allowRelativeUrls = allow
+	}
+
+	/// Controls whether raster `data:image/{png,jpeg,gif,webp};base64,` URLs are allowed.
+	/// `data:image/svg+xml` and `data:text/html` remain unconditionally blocked.
+	pub fun AllowDataImages(var self, allow: Bool) {
+		self.allowDataImages = allow
+	}
+
+	/// Controls whether a strict safe CSS property subset is allowed in `style` attributes.
+	pub fun AllowSafeStyle(var self, allow: Bool) {
+		self.allowSafeStyle = allow
+	}
+
+	/// Forces the given `rel` attribute value on every emitted `<a>` element.
+	pub fun ForceLinkRel(var self, rel: String) {
+		self.forceLinkRel = rel
+	}
+
+	/// Adds an element whose opening tag, content, and closing tag are completely removed.
+	pub fun StripWithContent(var self, tag: String) {
+		ListAddUniqueLower(self.stripContentTags, tag)
+	}
+
+	/// Sets the maximum allowed element nesting depth (clamped to at least 1).
+	pub fun MaxDepth(var self, depth: I64) {
+		self.maxDepth = if depth < 1 { 1 } else { depth }
+	}
+
+	/// Sets the maximum accepted input length in bytes (clamped to at least 0).
+	pub fun MaxInputBytes(var self, maxBytes: I64) {
+		self.maxInputBytes = if maxBytes < 0 { 0 } else { maxBytes }
+	}
+
+	/// Finalizes and returns the configured `Policy`.
+	pub fun Build(self) -> Policy {
+		Policy{
+			allowedTags: self.allowedTags
+			stripContentTags: self.stripContentTags
+			globalAttrs: self.globalAttrs
+			tagAttrs: self.tagAttrs
+			allowedSchemes: self.allowedSchemes
+			forceLinkRel: self.forceLinkRel
+			allowRelativeUrls: self.allowRelativeUrls
+			allowDataImages: self.allowDataImages
+			allowSafeStyle: self.allowSafeStyle
+			maxDepth: self.maxDepth
+			maxInputBytes: self.maxInputBytes
+		}
+	}
+}
+
+/// Strips all HTML tags and dangerous raw-text blocks, returning escaped plain text.
+pub fun StrictPolicy() -> Policy {
+	let b = PolicyBuilder.New()
+	b.Build()
+}
+
+/// Safe user-generated content policy (comments, forum posts, markdown output).
+/// Forces `rel="noopener noreferrer nofollow"` on all links and disallows inline styles and images.
+pub fun UgcPolicy() -> Policy {
+	var b = PolicyBuilder.New()
+	b.AllowElements([
+		"a", "b", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+		"i", "ins", "li", "ol", "p", "pre", "q", "s", "small", "span", "strong", "sub", "sup", "u",
+		"ul",
+	])
+	b.AllowAttrs(["title", "lang", "dir"])
+	b.AllowAttrsOn("a", ["href", "title", "rel"])
+	b.AllowAttrsOn("blockquote", ["cite"])
+	b.AllowAttrsOn("q", ["cite"])
+	b.AllowAttrsOn("ol", ["start", "reversed"])
+	b.AllowAttrsOn("code", ["class"])
+	b.AllowSchemes(["http", "https", "mailto"])
+	b.AllowRelativeUrls(true)
+	b.AllowSafeStyle(false)
+	b.ForceLinkRel("noopener noreferrer nofollow")
+	b.Build()
+}
+
+/// Safe rich-text editor policy supporting formatting, tables, safe images, and filtered inline CSS.
+pub fun RichTextPolicy() -> Policy {
+	var b = PolicyBuilder.New()
+	b.AllowElements([
+		"a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "col", "colgroup", "dd",
+		"del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
+		"hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small",
+		"span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u",
+		"ul",
+	])
+	b.AllowAttrs(["title", "lang", "dir", "class"])
+	b.AllowAttrsOn("a", ["href", "title", "rel", "target"])
+	b.AllowAttrsOn("img", ["src", "alt", "title", "width", "height"])
+	b.AllowAttrsOn("table", ["summary", "border", "cellpadding", "cellspacing"])
+	b.AllowAttrsOn("th", ["colspan", "rowspan", "scope", "align"])
+	b.AllowAttrsOn("td", ["colspan", "rowspan", "align"])
+	b.AllowAttrsOn("col", ["span", "width"])
+	b.AllowAttrsOn("colgroup", ["span", "width"])
+	b.AllowAttrsOn("blockquote", ["cite"])
+	b.AllowAttrsOn("q", ["cite"])
+	b.AllowAttrsOn("ol", ["start", "reversed"])
+	b.AllowSchemes(["http", "https", "mailto"])
+	b.AllowRelativeUrls(true)
+	b.AllowDataImages(false)
+	b.AllowSafeStyle(true)
+	b.ForceLinkRel("noopener noreferrer nofollow")
+	b.Build()
+}
