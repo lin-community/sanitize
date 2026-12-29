@@ -147,3 +147,153 @@ fun TestDepthAndSizeBombCaps(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind.Name(), "InputTooLarge")
 	}
 }
+
+fun AssertNoXssLeak(t: ^testing.Test, label: String, out: String) {
+	t.Assert(!out.Contains("<script"), label + " leaked <script: " + out)
+	t.Assert(!out.Contains("javascript:"), label + " leaked javascript:: " + out)
+	t.Assert(!out.Contains("vbscript:"), label + " leaked vbscript:: " + out)
+	t.Assert(!out.Contains("onerror="), label + " leaked onerror=: " + out)
+	t.Assert(!out.Contains("onload="), label + " leaked onload=: " + out)
+	t.Assert(!out.Contains("onclick="), label + " leaked onclick=: " + out)
+	t.Assert(!out.Contains("expression"), label + " leaked expression: " + out)
+	t.Assert(!out.Contains("<iframe"), label + " leaked <iframe: " + out)
+	t.Assert(!out.Contains("<object"), label + " leaked <object: " + out)
+	t.Assert(!out.Contains("<embed"), label + " leaked <embed: " + out)
+	t.Assert(!out.Contains("<base"), label + " leaked <base: " + out)
+	t.Assert(!out.Contains("<meta"), label + " leaked <meta: " + out)
+	t.Assert(!out.Contains("<form"), label + " leaked <form: " + out)
+	t.Assert(!out.Contains("<svg"), label + " leaked <svg: " + out)
+	t.Assert(!out.Contains("<math"), label + " leaked <math: " + out)
+	t.Assert(!out.Contains("<style"), label + " leaked <style: " + out)
+}
+
+@Test
+fun TestOwaspXssFilterEvasionTorture(t: ^testing.Test) {
+	let ugc = UgcPolicy()
+	let rich = RichTextPolicy()
+
+	// Control chars + zero-padded long numeric entities + named &colon; + backslash URLs
+	let ctrlJs = "<a href=\"" + String.FromBytes([0x01u8]) + "javascript:alert(1)\">click</a>"
+	let nullJs = "<a href=\"java" + String.FromBytes([0x00u8]) + "script:alert(1)\">click</a>"
+	let urlPayloads = [
+		#"<a href="javascript:alert(1)">click</a>"#,
+		#"<a href="&#00000000000106;avascript:alert(1)">click</a>"#,
+		#"<a href="&#x000000006A;avascript:alert(1)">click</a>"#,
+		#"<a href="javascript&#000000000058;alert(1)">click</a>"#,
+		#"<a href="javascript&colon;alert(1)">click</a>"#,
+		#"<a href="java&#x09;script:alert(1)">click</a>"#,
+		#"<a href="java&#x0a;script:alert(1)">click</a>"#,
+		#"<a href="java&#x0d;script:alert(1)">click</a>"#,
+		ctrlJs,
+		nullJs,
+		#"<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">click</a>"#,
+		#"<a href="vbscript:msgbox(1)">click</a>"#,
+		#"<a href="\\evil.com/xss.js">click</a>"#,
+		#"<a href="/\evil.com/xss.js">click</a>"#,
+	]
+	for payload in urlPayloads {
+		let got = ugc.Sanitize(payload)
+		t.Equal(got, #"<a rel="noopener noreferrer nofollow">click</a>"#, "URL payload must be stripped: " + payload)
+		AssertNoXssLeak(t, "ugc url", got)
+	}
+
+	// Self-closing raw-text HTML5 bypasses (`<script/>`, `<style/>`, `<iframe/>`) + `<svg/onload=...>`
+	t.Equal(ugc.Sanitize("<script/>alert(1)</script>safe"), "safe")
+	t.Equal(ugc.Sanitize("<style/>body{background:red}</style>safe"), "safe")
+	t.Equal(ugc.Sanitize("<iframe/>evil</iframe>safe"), "safe")
+	t.Equal(ugc.Sanitize("<svg/onload=alert(1)/>safe"), "safe")
+	t.Equal(ugc.Sanitize("<svg/onload=alert(1)>"), "")
+	t.Equal(ugc.Sanitize("<title>evil</title>safe"), "safe")
+	t.Equal(
+		ugc.Sanitize(#"<base href="https://evil.com/"><meta http-equiv="refresh" content="0;url=javascript:alert(1)">ok"#),
+		"ok",
+	)
+	t.Equal(rich.Sanitize("<img src=x onerror=alert(1)>"), #"<img src="x">"#)
+
+	// Non-void HTML elements with trailing `/>` still balance properly
+	t.Equal(
+		ugc.Sanitize(#"<a href="https://example.com/"/>click</a>"#),
+		#"<a href="https://example.com/" rel="noopener noreferrer nofollow">click</a>"#,
+	)
+
+	// Nested / malformed tags and HTML5 abruptly-closed / bang-closed comments
+	let tricky = [
+		"<<script>alert(1)//<</script>",
+		"<scr<script>ipt>alert(1)</script>",
+		"<!--><script>alert(1)</script>ok",
+		"<!---><script>alert(1)</script>ok",
+		"<!-- foo --!><script>alert(1)</script>ok",
+		"<!-- unclosed <script>alert(1)",
+		#"<p title="><script>alert(1)</script>">safe</p>"#,
+	]
+	for payload in tricky {
+		let g1 = ugc.Sanitize(payload)
+		let g2 = rich.Sanitize(payload)
+		AssertNoXssLeak(t, "tricky ugc", g1)
+		AssertNoXssLeak(t, "tricky rich", g2)
+	}
+	t.Equal(ugc.Sanitize("<!--><script>alert(1)</script>ok"), "ok")
+	t.Equal(ugc.Sanitize("<!-- foo --!><script>alert(1)</script>ok"), "ok")
+}
+
+@Test
+fun TestCssEvasionAndSafeMarkdownPreservation(t: ^testing.Test) {
+	let rich = RichTextPolicy()
+	// Whitespace-separated `expression (alert(1))`, `url (...)`, double-encoded CSS entities, comments, backslashes
+	for badStyle in [
+		#"<p style="width: expression (alert(1))">x</p>"#,
+		#"<p style="background-color: url (https://evil.com/exfil)">x</p>"#,
+		#"<p style="color: url(javascript:alert(1))">x</p>"#,
+		#"<p style="color: expr&#32;ession(alert(1))">x</p>"#,
+		#"<p style="color: red; width: expr\65ssion(1)">x</p>"#,
+		#"<p style="color: /*comment*/ red">x</p>"#,
+		#"<p style="color: &amp;#92;red">x</p>"#,
+	] {
+		let got = rich.Sanitize(badStyle)
+		t.Equal(got, "<p>x</p>", "dangerous CSS must be stripped: " + badStyle)
+	}
+
+	// Safe Markdown-rendered HTML is preserved cleanly
+	let mdHtml = """
+		<h1>Title</h1><p>Hello <strong>bold</strong> and <em>italic</em> with <code>code</code>.</p><ul><li><a href="https://linlang.dev">Lin</a></li></ul>
+		"""
+	let cleaned = SanitizeUgc(mdHtml)
+	t.Assert(cleaned.Contains("<h1>Title</h1>"))
+	t.Assert(cleaned.Contains("<strong>bold</strong>"))
+	t.Assert(cleaned.Contains("<em>italic</em>"))
+	t.Assert(cleaned.Contains("<code>code</code>"))
+	t.Assert(cleaned.Contains(#"<a href="https://linlang.dev" rel="noopener noreferrer nofollow">Lin</a>"#))
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun SanitizeRaceWorker(ugc: Policy, rich: Policy, iters: I64) -> Bool {
+	var i = 0
+	for i < iters {
+		let a = ugc.Sanitize(#"<ScRiPt>alert(1)</ScRiPt><a href="&#00000000106;avascript:alert(1)">ok</a>"#)
+		if a != #"<a rel="noopener noreferrer nofollow">ok</a>"# {
+			return false
+		}
+		let b = rich.Sanitize(#"<p style="color: red; width: expression (alert(1))"><img src="https://example.com/a.png" onerror="alert(1)"></p>"#)
+		if b != #"<p style="color: red"><img src="https://example.com/a.png"></p>"# {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSanitizeConcurrentRace(t: ^testing.Test) {
+	let ugc = UgcPolicy()
+	let rich = RichTextPolicy()
+	let tasks: List[Task[Bool]] = []
+	var w = 0
+	for w < 4 {
+		tasks.Push(spawn { SanitizeRaceWorker(ugc, rich, 200) })
+		w += 1
+	}
+	for task in tasks {
+		t.Assert(task.Join(), "concurrent sanitize worker failed")
+	}
+}

@@ -92,8 +92,8 @@ fun ListAddUniqueLower(list: List[String], raw: String) {
 fun DefaultStripContentTags() -> List[String] {
 	[
 		"script", "style", "iframe", "object", "embed", "form", "svg", "math", "noscript",
-		"template", "applet", "frame", "frameset", "head", "textarea", "xmp", "noembed", "noframes",
-		"plaintext",
+		"template", "applet", "frame", "frameset", "head", "textarea", "title", "xmp", "noembed",
+		"noframes", "plaintext",
 	]
 }
 
@@ -209,7 +209,7 @@ def PolicyBuilder {
 			if let .Some(attr) = attrs.Get(i) {
 				let low = bytes.AsciiLower(attr)
 				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-						low != "srcdoc" && low != "xmlns" {
+						low != "srcdoc" && low != "xmlns" && low != "formaction" {
 					ListAddUniqueLower(self.globalAttrs, low)
 				}
 			}
@@ -241,7 +241,7 @@ def PolicyBuilder {
 				if let .Some(attr) = attrs.Get(j) {
 					let low = bytes.AsciiLower(attr)
 					if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-							low != "srcdoc" && low != "xmlns" {
+							low != "srcdoc" && low != "xmlns" && low != "formaction" {
 						ListAddUniqueLower(list, low)
 					}
 				}
@@ -255,7 +255,7 @@ def PolicyBuilder {
 					if let .Some(attr) = attrs.Get(j) {
 						let low = bytes.AsciiLower(attr)
 						if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-								low != "srcdoc" && low != "xmlns" {
+								low != "srcdoc" && low != "xmlns" && low != "formaction" {
 							ListAddUniqueLower(rule.attrs, low)
 						}
 					}

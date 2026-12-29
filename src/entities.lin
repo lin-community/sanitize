@@ -114,30 +114,41 @@ pub fun DecodeHtmlEntities(input: String) -> String {
 			}
 			let startDigits = j
 			var cp: I64 = 0
-			var digits = 0
-			for j < n && digits < 8 {
+			var overflow = false
+			for j < n {
 				let c = input.ByteAt(j)
 				if isHex {
 					let hv = HexVal(c)
 					if hv < 0 {
 						break
 					}
-					cp = cp * 16 + hv
+					if !overflow {
+						cp = cp * 16 + hv
+						if cp > 0x10FFFF {
+							overflow = true
+						}
+					}
 				} else {
 					if !IsAsciiDigit(c) {
 						break
 					}
-					cp = cp * 10 + (c - b'0') as I64
+					if !overflow {
+						cp = cp * 10 + (c - b'0') as I64
+						if cp > 0x10FFFF {
+							overflow = true
+						}
+					}
 				}
 				j += 1
-				digits += 1
 			}
 			if j > startDigits {
-				// Consume optional trailing semicolon (and skip extra leading zeros handled above).
+				// Consume optional trailing semicolon (all leading zeros were already consumed).
 				if j < n && input.ByteAt(j) == b';' {
 					j += 1
 				}
-				AppendCodePointUtf8(var sb, cp)
+				if !overflow {
+					AppendCodePointUtf8(var sb, cp)
+				}
 				i = j
 				continue
 			}
@@ -288,8 +299,35 @@ fun IsSafeCssProperty(propLower: String) -> Bool {
 		propLower == "white-space"
 }
 
+fun CompactCssLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b > 0x20u8 && b != 0x7Fu8 {
+			if b >= b'A' && b <= b'Z' {
+				sb.AppendByte(b + 32u8)
+			} else {
+				sb.AppendByte(b)
+			}
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
 fun IsSafeCssValue(rawVal: String) -> Bool {
-	let val = DecodeHtmlEntities(rawVal)
+	var val = rawVal
+	var pass = 0
+	for pass < 4 {
+		let next = DecodeHtmlEntities(val)
+		if next == val {
+			break
+		}
+		val = next
+		pass += 1
+	}
 	let n = val.Len()
 	if n == 0 || n > 128 {
 		return false
@@ -304,14 +342,18 @@ fun IsSafeCssValue(rawVal: String) -> Bool {
 		}
 		i += 1
 	}
-	// Block known CSS injection vectors.
-	if ContainsAsciiInsensitive(val, "url(") || ContainsAsciiInsensitive(val, "expression(") ||
-			ContainsAsciiInsensitive(val, "javascript:") ||
-			ContainsAsciiInsensitive(val, "vbscript:") ||
-			ContainsAsciiInsensitive(val, "behavior:") ||
-			ContainsAsciiInsensitive(val, "@import") ||
-			ContainsAsciiInsensitive(val, "-moz-binding") || ContainsAsciiInsensitive(val, "/*") ||
-			ContainsAsciiInsensitive(val, "*/") {
+	// Block known CSS injection vectors even when whitespace-separated (e.g. `expression (1)` or `url (x)`).
+	let compact = CompactCssLower(val)
+	if ContainsAsciiInsensitive(compact, "url(") ||
+			ContainsAsciiInsensitive(compact, "expression(") ||
+			ContainsAsciiInsensitive(compact, "javascript:") ||
+			ContainsAsciiInsensitive(compact, "vbscript:") ||
+			ContainsAsciiInsensitive(compact, "data:") ||
+			ContainsAsciiInsensitive(compact, "behavior:") ||
+			ContainsAsciiInsensitive(compact, "@import") ||
+			ContainsAsciiInsensitive(compact, "-moz-binding") ||
+			ContainsAsciiInsensitive(compact, "binding:") ||
+			ContainsAsciiInsensitive(compact, "/*") || ContainsAsciiInsensitive(compact, "*/") {
 		return false
 	}
 	true
@@ -319,7 +361,16 @@ fun IsSafeCssValue(rawVal: String) -> Bool {
 
 /// Filters an inline `style` attribute value down to a safe subset of CSS declarations.
 pub fun SanitizeCssStyle(raw: String) -> String {
-	let decoded = DecodeHtmlEntities(raw)
+	var decoded = raw
+	var pass = 0
+	for pass < 4 {
+		let next = DecodeHtmlEntities(decoded)
+		if next == decoded {
+			break
+		}
+		decoded = next
+		pass += 1
+	}
 	if ContainsAsciiInsensitive(decoded, "/*") || ContainsAsciiInsensitive(decoded, "\\") {
 		return ""
 	}

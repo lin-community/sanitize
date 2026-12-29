@@ -26,10 +26,15 @@ fun IsVoidElement(tagLower: String) -> Bool {
 		tagLower == "track" || tagLower == "wbr"
 }
 
+fun IsForeignSelfClosingTag(tagLower: String) -> Bool {
+	tagLower == "svg" || tagLower == "math"
+}
+
 fun IsUrlAttr(attrLower: String) -> Bool {
 	attrLower == "href" || attrLower == "src" || attrLower == "cite" || attrLower == "poster" ||
 		attrLower == "action" || attrLower == "formaction" || attrLower == "xlink:href" ||
-		attrLower == "background" || attrLower == "longdesc"
+		attrLower == "background" || attrLower == "longdesc" || attrLower == "dynsrc" ||
+		attrLower == "lowsrc" || attrLower == "ping" || attrLower == "data"
 }
 
 fun HasSafeDataImagePrefix(normLower: String) -> Bool {
@@ -47,8 +52,8 @@ fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
 	if norm.Len() == 0 {
 		return .None
 	}
-	// Block any backslash obfuscation before authority/scheme checks.
-	if norm.StartsWith(#"\\"#) {
+	// Block any backslash obfuscation before authority/scheme checks (`\\evil`, `/\evil`, `\evil`).
+	if norm.ByteAt(0) == b'\\' || norm.StartsWith("/\\") {
 		return .None
 	}
 	// Find whether a scheme separator ':' appears before '/', '?', '#'.
@@ -153,10 +158,23 @@ fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
 
 fun FindCommentEnd(html: String, startPos: I64) -> I64 {
 	let n = html.Len()
+	// HTML5 abruptly-closed comments: `<!-->` and `<!--->`
+	if startPos < n && html.ByteAt(startPos) == b'>' {
+		return startPos + 1
+	}
+	if startPos + 1 < n && html.ByteAt(startPos) == b'-' && html.ByteAt(startPos + 1) == b'>' {
+		return startPos + 2
+	}
 	var i = startPos
 	for i + 2 < n {
-		if html.ByteAt(i) == b'-' && html.ByteAt(i + 1) == b'-' && html.ByteAt(i + 2) == b'>' {
-			return i + 3
+		if html.ByteAt(i) == b'-' && html.ByteAt(i + 1) == b'-' {
+			if html.ByteAt(i + 2) == b'>' {
+				return i + 3
+			}
+			// HTML5 incorrectly-closed comment: `--!>`
+			if i + 3 < n && html.ByteAt(i + 2) == b'!' && html.ByteAt(i + 3) == b'>' {
+				return i + 4
+			}
 		}
 		i += 1
 	}
@@ -392,14 +410,16 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 
 			// Track nested raw-text/stripped elements.
 			if skipDepth > 0 {
-				if tagLower == skipTag && !selfClosing {
+				if tagLower == skipTag && !(selfClosing && IsForeignSelfClosingTag(tagLower)) {
 					skipDepth += 1
 				}
 				continue
 			}
 
 			if policy.ShouldStripContent(tagLower) {
-				if !selfClosing && !IsVoidElement(tagLower) {
+				// Non-void HTML raw-text elements (e.g. `<script/>`, `<style/>`, `<iframe/>`) are NOT
+				// self-closing in HTML5; only void elements and foreign `<svg/>`/`<math/>` self-close.
+				if !IsVoidElement(tagLower) && !(selfClosing && IsForeignSelfClosingTag(tagLower)) {
 					skipTag = tagLower
 					skipDepth = 1
 				}
@@ -410,7 +430,8 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 				continue
 			}
 
-			let isVoid = IsVoidElement(tagLower) || selfClosing
+			// Non-void HTML elements ignore `/>` in HTML5, so always balance them on `openTags`.
+			let isVoid = IsVoidElement(tagLower)
 			if !isVoid && openTags.Len() + 1 > policy.maxDepth {
 				return .Err(SanitizeError.New(.NestingTooDeep, "HTML nesting depth exceeds maxDepth ${policy.maxDepth}"))
 			}
