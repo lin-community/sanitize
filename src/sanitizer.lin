@@ -1,29 +1,74 @@
 //! Linear-time whitelist HTML sanitizer using `url` for scheme validation.
 
-import bytes
 import url
 
+@Inline
+@NoGC
 fun IsTagNameStart(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
 }
 
+@Inline
+@NoGC
 fun IsTagNameChar(b: U8) -> Bool {
 	IsTagNameStart(b) || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b':'
 }
 
+@Inline
+@NoGC
 fun IsAttrNameChar(b: U8) -> Bool {
 	IsTagNameChar(b) || b == b'.'
 }
 
+@Inline
+@NoGC
 fun IsSpace(b: U8) -> Bool {
 	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0Cu8
 }
 
 fun IsVoidElement(tagLower: String) -> Bool {
-	tagLower == "area" || tagLower == "base" || tagLower == "br" || tagLower == "col" ||
-		tagLower == "embed" || tagLower == "hr" || tagLower == "img" || tagLower == "input" ||
-		tagLower == "link" || tagLower == "meta" || tagLower == "param" || tagLower == "source" ||
-		tagLower == "track" || tagLower == "wbr"
+	let n = tagLower.Len()
+	if n < 2 || n > 6 {
+		return false
+	}
+	let b0 = tagLower.ByteAt(0)
+	if b0 == b'b' {
+		return tagLower == "br" || tagLower == "base"
+	}
+	if b0 == b'h' {
+		return tagLower == "hr"
+	}
+	if b0 == b'i' {
+		return tagLower == "img" || tagLower == "input"
+	}
+	if b0 == b'a' {
+		return tagLower == "area"
+	}
+	if b0 == b'c' {
+		return tagLower == "col"
+	}
+	if b0 == b'e' {
+		return tagLower == "embed"
+	}
+	if b0 == b'l' {
+		return tagLower == "link"
+	}
+	if b0 == b'm' {
+		return tagLower == "meta"
+	}
+	if b0 == b'p' {
+		return tagLower == "param"
+	}
+	if b0 == b's' {
+		return tagLower == "source"
+	}
+	if b0 == b't' {
+		return tagLower == "track"
+	}
+	if b0 == b'w' {
+		return tagLower == "wbr"
+	}
+	false
 }
 
 fun IsForeignSelfClosingTag(tagLower: String) -> Bool {
@@ -31,10 +76,42 @@ fun IsForeignSelfClosingTag(tagLower: String) -> Bool {
 }
 
 fun IsUrlAttr(attrLower: String) -> Bool {
-	attrLower == "href" || attrLower == "src" || attrLower == "cite" || attrLower == "poster" ||
-		attrLower == "action" || attrLower == "formaction" || attrLower == "xlink:href" ||
-		attrLower == "background" || attrLower == "longdesc" || attrLower == "dynsrc" ||
-		attrLower == "lowsrc" || attrLower == "ping" || attrLower == "data"
+	let n = attrLower.Len()
+	if n < 3 || n > 10 {
+		return false
+	}
+	let b0 = attrLower.ByteAt(0)
+	if b0 == b'h' {
+		return attrLower == "href"
+	}
+	if b0 == b's' {
+		return attrLower == "src"
+	}
+	if b0 == b'c' {
+		return attrLower == "cite"
+	}
+	if b0 == b'p' {
+		return attrLower == "poster" || attrLower == "ping"
+	}
+	if b0 == b'a' {
+		return attrLower == "action"
+	}
+	if b0 == b'f' {
+		return attrLower == "formaction"
+	}
+	if b0 == b'x' {
+		return attrLower == "xlink:href"
+	}
+	if b0 == b'b' {
+		return attrLower == "background"
+	}
+	if b0 == b'l' {
+		return attrLower == "longdesc" || attrLower == "lowsrc"
+	}
+	if b0 == b'd' {
+		return attrLower == "dynsrc" || attrLower == "data"
+	}
+	false
 }
 
 fun HasSafeDataImagePrefix(normLower: String) -> Bool {
@@ -45,23 +122,49 @@ fun HasSafeDataImagePrefix(normLower: String) -> Bool {
 		normLower.StartsWith("data:image/webp;base64,")
 }
 
+fun CleanDecodedUrlNoControl(decoded: String) -> ?String {
+	let bs = decoded.Bytes()
+	let tn = bs.Len()
+	var start = 0
+	for start < tn && bs[start] <= 0x20u8 {
+		start += 1
+	}
+	var end = tn
+	for end > start && bs[end - 1] <= 0x20u8 {
+		end -= 1
+	}
+	if start >= end {
+		return .None
+	}
+	var k = start
+	for k < end {
+		let cb = bs[k]
+		if cb < 0x20u8 || cb == 0x7Fu8 {
+			return .None
+		}
+		k += 1
+	}
+	.Some(decoded.Slice(start, end))
+}
+
 /// Validates and returns a safe URL string, or `Option.None` if blocked.
 fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
 	let trimmedRaw = DecodeHtmlEntities(rawVal)
 	let norm = NormalizeForUrlCheck(rawVal)
-	if norm.Len() == 0 {
+	let normBytes = norm.Bytes()
+	let nn = normBytes.Len()
+	if nn == 0 {
 		return .None
 	}
 	// Block any backslash obfuscation before authority/scheme checks (`\\evil`, `/\evil`, `\evil`).
-	if norm.ByteAt(0) == b'\\' || norm.StartsWith("/\\") {
+	if normBytes[0] == b'\\' || (nn >= 2 && normBytes[0] == b'/' && normBytes[1] == b'\\') {
 		return .None
 	}
 	// Find whether a scheme separator ':' appears before '/', '?', '#'.
 	var hasColon = false
 	var i = 0
-	let nn = norm.Len()
 	for i < nn {
-		let b = norm.ByteAt(i)
+		let b = normBytes[i]
 		if b == b':' {
 			hasColon = true
 			break
@@ -74,55 +177,18 @@ fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
 	if hasColon {
 		if norm.StartsWith("data:") {
 			if policy.allowDataImages && HasSafeDataImagePrefix(norm) {
-				let tn = trimmedRaw.Len()
-				var start = 0
-				for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
-					start += 1
-				}
-				var end = tn
-				for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
-					end -= 1
-				}
-				let clean = trimmedRaw[start..end]
-				var k = 0
-				for k < clean.Len() {
-					let cb = clean.ByteAt(k)
-					if cb < 0x20u8 || cb == 0x7Fu8 {
-						return .None
-					}
-					k += 1
-				}
-				return .Some(clean)
+				return CleanDecodedUrlNoControl(trimmedRaw)
 			}
 			return .None
 		}
 		// Parse normalized URL through `lin-community/url` to verify scheme structure.
 		match url.Parse(norm) {
 			.Ok(parsed) => {
-				let scheme = bytes.AsciiLower(parsed.scheme)
+				let scheme = AsciiLowerFast(parsed.scheme)
 				if scheme.Len() == 0 || !policy.IsSchemeAllowed(scheme) {
 					return .None
 				}
-				// Re-check original decoded string has no control characters before emitting.
-				var k = 0
-				let tn = trimmedRaw.Len()
-				var start = 0
-				for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
-					start += 1
-				}
-				var end = tn
-				for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
-					end -= 1
-				}
-				let clean = trimmedRaw[start..end]
-				for k < clean.Len() {
-					let cb = clean.ByteAt(k)
-					if cb < 0x20u8 || cb == 0x7Fu8 {
-						return .None
-					}
-					k += 1
-				}
-				return .Some(clean)
+				return CleanDecodedUrlNoControl(trimmedRaw)
 			}
 			.Err(_) => return .None
 		}
@@ -131,48 +197,26 @@ fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
 	if !policy.allowRelativeUrls {
 		return .None
 	}
-	// Reject protocol-relative URLs with whitespace/control chars or empty authority bypass.
-	var k = 0
-	let tn = trimmedRaw.Len()
-	var start = 0
-	for start < tn && trimmedRaw.ByteAt(start) <= 0x20u8 {
-		start += 1
-	}
-	var end = tn
-	for end > start && trimmedRaw.ByteAt(end - 1) <= 0x20u8 {
-		end -= 1
-	}
-	let clean = trimmedRaw[start..end]
-	if clean.Len() == 0 {
-		return .None
-	}
-	for k < clean.Len() {
-		let cb = clean.ByteAt(k)
-		if cb < 0x20u8 || cb == 0x7Fu8 {
-			return .None
-		}
-		k += 1
-	}
-	.Some(clean)
+	CleanDecodedUrlNoControl(trimmedRaw)
 }
 
-fun FindCommentEnd(html: String, startPos: I64) -> I64 {
-	let n = html.Len()
+@NoGC
+fun FindCommentEnd(bs: Slice[U8], n: I64, startPos: I64) -> I64 {
 	// HTML5 abruptly-closed comments: `<!-->` and `<!--->`
-	if startPos < n && html.ByteAt(startPos) == b'>' {
+	if startPos < n && bs[startPos] == b'>' {
 		return startPos + 1
 	}
-	if startPos + 1 < n && html.ByteAt(startPos) == b'-' && html.ByteAt(startPos + 1) == b'>' {
+	if startPos + 1 < n && bs[startPos] == b'-' && bs[startPos + 1] == b'>' {
 		return startPos + 2
 	}
 	var i = startPos
 	for i + 2 < n {
-		if html.ByteAt(i) == b'-' && html.ByteAt(i + 1) == b'-' {
-			if html.ByteAt(i + 2) == b'>' {
+		if bs[i] == b'-' && bs[i + 1] == b'-' {
+			if bs[i + 2] == b'>' {
 				return i + 3
 			}
 			// HTML5 incorrectly-closed comment: `--!>`
-			if i + 3 < n && html.ByteAt(i + 2) == b'!' && html.ByteAt(i + 3) == b'>' {
+			if i + 3 < n && bs[i + 2] == b'!' && bs[i + 3] == b'>' {
 				return i + 4
 			}
 		}
@@ -181,11 +225,11 @@ fun FindCommentEnd(html: String, startPos: I64) -> I64 {
 	n
 }
 
-fun FindCdataEnd(html: String, startPos: I64) -> I64 {
-	let n = html.Len()
+@NoGC
+fun FindCdataEnd(bs: Slice[U8], n: I64, startPos: I64) -> I64 {
 	var i = startPos
 	for i + 2 < n {
-		if html.ByteAt(i) == b']' && html.ByteAt(i + 1) == b']' && html.ByteAt(i + 2) == b'>' {
+		if bs[i] == b']' && bs[i + 1] == b']' && bs[i + 2] == b'>' {
 			return i + 3
 		}
 		i += 1
@@ -193,12 +237,12 @@ fun FindCdataEnd(html: String, startPos: I64) -> I64 {
 	n
 }
 
-fun FindGtOutsideQuotes(html: String, startPos: I64) -> I64 {
-	let n = html.Len()
+@NoGC
+fun FindGtOutsideQuotes(bs: Slice[U8], n: I64, startPos: I64) -> I64 {
 	var i = startPos
 	var quote: U8 = 0u8
 	for i < n {
-		let b = html.ByteAt(i)
+		let b = bs[i]
 		if quote != 0u8 {
 			if b == quote {
 				quote = 0u8
@@ -215,159 +259,207 @@ fun FindGtOutsideQuotes(html: String, startPos: I64) -> I64 {
 	n
 }
 
-struct ParsedAttr {
-	name: String
-	value: String
-	hasValue: Bool
-}
-
-fun ParseTagAttrs(raw: String) -> List[ParsedAttr] {
-	let attrs: List[ParsedAttr] = []
-	let n = raw.Len()
-	var i = 0
-	for i < n && attrs.Len() < MAX_ATTRS_PER_TAG {
-		for i < n && (IsSpace(raw.ByteAt(i)) || raw.ByteAt(i) == b'/') {
+/// Parses and emits safe attributes directly from `html[attrStart..attrEnd]` into `out`
+/// with zero intermediate `List[ParsedAttr]` allocation. Returns `true` if a `rel` attr was emitted.
+fun EmitSafeTagAttrs(
+	policy: Policy,
+	tagLower: String,
+	html: String,
+	bs: Slice[U8],
+	attrStart: I64,
+	attrEnd: I64,
+	out: StringBuilder,
+) -> Bool {
+	var relWritten = false
+	var attrCount: I64 = 0
+	var i = attrStart
+	for i < attrEnd && attrCount < MAX_ATTRS_PER_TAG {
+		for i < attrEnd && (IsSpace(bs[i]) || bs[i] == b'/') {
 			i += 1
 		}
-		if i >= n {
+		if i >= attrEnd {
 			break
 		}
 		let nameStart = i
-		for i < n && IsAttrNameChar(raw.ByteAt(i)) {
+		for i < attrEnd && IsAttrNameChar(bs[i]) {
 			i += 1
 		}
 		if i == nameStart {
 			i += 1
 			continue
 		}
-		let nameLower = bytes.AsciiLower(raw[nameStart..i])
-		for i < n && IsSpace(raw.ByteAt(i)) {
+		let nameLower = AsciiLowerSlice(html, nameStart, i)
+		for i < attrEnd && IsSpace(bs[i]) {
 			i += 1
 		}
-		var value = ""
+		var valStart = i
+		var valEnd = i
 		var hasValue = false
-		if i < n && raw.ByteAt(i) == b'=' {
+		if i < attrEnd && bs[i] == b'=' {
 			hasValue = true
 			i += 1
-			for i < n && IsSpace(raw.ByteAt(i)) {
+			for i < attrEnd && IsSpace(bs[i]) {
 				i += 1
 			}
-			if i < n && (raw.ByteAt(i) == b'"' || raw.ByteAt(i) == b'\'') {
-				let q = raw.ByteAt(i)
+			if i < attrEnd && (bs[i] == b'"' || bs[i] == b'\'') {
+				let q = bs[i]
 				i += 1
-				let valStart = i
-				for i < n && raw.ByteAt(i) != q {
+				valStart = i
+				for i < attrEnd && bs[i] != q {
 					i += 1
 				}
-				let valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+				valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
 					valStart + MAX_ATTR_VALUE_BYTES
 				} else {
 					i
 				}
-				value = raw[valStart..valEnd]
-				if i < n {
+				if i < attrEnd {
 					i += 1
 				}
 			} else {
-				let valStart = i
-				for i < n && !IsSpace(raw.ByteAt(i)) {
+				valStart = i
+				for i < attrEnd && !IsSpace(bs[i]) {
 					i += 1
 				}
-				let valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+				valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
 					valStart + MAX_ATTR_VALUE_BYTES
 				} else {
 					i
 				}
-				value = raw[valStart..valEnd]
 			}
 		}
-		attrs.Push(ParsedAttr{ name: nameLower; value: value; hasValue: hasValue })
-	}
-	attrs
-}
+		attrCount += 1
 
-fun StackContains(stack: List[String], tagLower: String) -> I64 {
-	var i = stack.Len() - 1
-	for i >= 0 {
-		if let .Some(t) = stack.Get(i) {
-			if t == tagLower {
-				return i
-			}
+		if !policy.IsAttrAllowed(tagLower, nameLower) {
+			continue
 		}
-		i -= 1
+		if tagLower == "a" && nameLower == "rel" && policy.forceLinkRel.Len() > 0 {
+			continue
+		}
+		let attrVal = if valEnd > valStart {
+			html.Slice(valStart, valEnd)
+		} else {
+			""
+		}
+		if nameLower == "style" {
+			_ = SanitizeCssStyleInto(attrVal, out, true, true)
+			continue
+		}
+		if IsUrlAttr(nameLower) {
+			if let .Some(safeUrl) = SanitizeUrlAttr(policy, attrVal) {
+				out.AppendByte(b' ')
+				out.Append(nameLower)
+				out.Append("=\"")
+				EscapeTextInto(safeUrl, out)
+				out.AppendByte(b'"')
+			}
+			continue
+		}
+		out.AppendByte(b' ')
+		out.Append(nameLower)
+		if hasValue {
+			out.Append("=\"")
+			EscapeTextInto(DecodeHtmlEntities(attrVal), out)
+			out.AppendByte(b'"')
+		}
+		if nameLower == "rel" {
+			relWritten = true
+		}
 	}
-	-1
+	relWritten
 }
 
-fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
-	let n = html.Len()
+fun SanitizeCoreInto(policy: Policy, html: String, out: StringBuilder) -> Unit ! SanitizeError {
+	let bs = html.Bytes()
+	let n = bs.Len()
 	if n > policy.maxInputBytes {
 		return .Err(SanitizeError.New(.InputTooLarge, "input length ${n} exceeds maxInputBytes ${policy.maxInputBytes}"))
 	}
 	if n == 0 {
-		return .Ok("")
+		return .Ok(.())
 	}
-	let out = StringBuilder.New()
-	let openTags: List[String] = []
+	out.Reserve(n + 32)
+	var inlineStack = Array[String, 64].Zero()
+	var depth: I64 = 0
+	var extraStack: ?List[String] = .None
 	var skipTag = ""
 	var skipDepth: I64 = 0
 	var i = 0
 
 	for i < n {
-		let b = html.ByteAt(i)
+		let b = bs[i]
 		if b != b'<' {
 			if skipDepth == 0 {
-				if b == b'&' {
-					out.Append("&amp;")
-				} else if b == b'>' {
-					out.Append("&gt;")
-				} else if b == b'"' {
-					out.Append("&quot;")
-				} else if b == b'\'' {
-					out.Append("&#39;")
-				} else {
-					out.AppendByte(b)
+				let runStart = i
+				for i < n {
+					let c = bs[i]
+					if c == b'<' || c == b'&' || c == b'>' || c == b'"' || c == b'\'' {
+						break
+					}
+					i += 1
+				}
+				if i > runStart {
+					out.AppendSlice(bs[runStart..i])
+				}
+				if i < n && bs[i] != b'<' {
+					let c = bs[i]
+					if c == b'&' {
+						out.Append("&amp;")
+					} else if c == b'>' {
+						out.Append("&gt;")
+					} else if c == b'"' {
+						out.Append("&quot;")
+					} else {
+						out.Append("&#39;")
+					}
+					i += 1
+				}
+			} else {
+				i += 1
+				for i < n && bs[i] != b'<' {
+					i += 1
 				}
 			}
-			i += 1
 			continue
 		}
 
 		// Handle HTML comments <!-- ... -->
-		if i + 3 < n && html.ByteAt(i + 1) == b'!' && html.ByteAt(i + 2) == b'-' && html.ByteAt(i + 3) == b'-' {
-			i = FindCommentEnd(html, i + 4)
+		if i + 3 < n && bs[i + 1] == b'!' && bs[i + 2] == b'-' && bs[i + 3] == b'-' {
+			i = FindCommentEnd(bs, n, i + 4)
 			continue
 		}
 
 		// Handle CDATA sections <![CDATA[ ... ]]>
-		if i + 8 < n && html[i..i + 9] == "<![CDATA[" {
-			i = FindCdataEnd(html, i + 9)
+		if i + 8 < n && bs[i + 1] == b'!' && bs[i + 2] == b'[' && bs[i + 3] == b'C' &&
+				bs[i + 4] == b'D' && bs[i + 5] == b'A' && bs[i + 6] == b'T' && bs[i + 7] == b'A' &&
+				bs[i + 8] == b'[' {
+			i = FindCdataEnd(bs, n, i + 9)
 			continue
 		}
 
 		// Handle declarations / processing instructions <!...> and <?...>
-		if i + 1 < n && (html.ByteAt(i + 1) == b'!' || html.ByteAt(i + 1) == b'?') {
-			let gt = FindGtOutsideQuotes(html, i + 2)
+		if i + 1 < n && (bs[i + 1] == b'!' || bs[i + 1] == b'?') {
+			let gt = FindGtOutsideQuotes(bs, n, i + 2)
 			i = if gt < n { gt + 1 } else { n }
 			continue
 		}
 
 		// Check closing tag </name>
-		if i + 1 < n && html.ByteAt(i + 1) == b'/' {
+		if i + 1 < n && bs[i + 1] == b'/' {
 			var j = i + 2
-			for j < n && IsSpace(html.ByteAt(j)) {
+			for j < n && IsSpace(bs[j]) {
 				j += 1
 			}
 			let nameStart = j
-			for j < n && IsTagNameChar(html.ByteAt(j)) {
+			for j < n && IsTagNameChar(bs[j]) {
 				j += 1
 			}
-			let gt = FindGtOutsideQuotes(html, j)
+			let gt = FindGtOutsideQuotes(bs, n, j)
 			if j == nameStart {
 				i = if gt < n { gt + 1 } else { n }
 				continue
 			}
-			let tagLower = bytes.AsciiLower(html[nameStart..j])
+			let tagLower = AsciiLowerSlice(html, nameStart, j)
 			i = if gt < n { gt + 1 } else { n }
 
 			if skipDepth > 0 {
@@ -381,14 +473,40 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 			}
 
 			if policy.IsTagAllowed(tagLower) && !IsVoidElement(tagLower) {
-				let idx = StackContains(openTags, tagLower)
-				if idx >= 0 {
-					for openTags.Len() > idx {
-						if let .Some(popped) = openTags.Pop() {
-							out.Append("</")
-							out.Append(popped)
-							out.AppendByte(b'>')
+				var idx: I64 = -1
+				var k = depth - 1
+				for k >= 0 {
+					let cur = if k < 64 {
+						inlineStack[k]
+					} else {
+						match extraStack {
+							.Some(es) => es[k - 64]
+							.None => ""
 						}
+					}
+					if cur == tagLower {
+						idx = k
+						break
+					}
+					k -= 1
+				}
+				if idx >= 0 {
+					for depth > idx {
+						depth -= 1
+						let popped = if depth < 64 {
+							inlineStack[depth]
+						} else {
+							match extraStack {
+								.Some(es) => match es.Pop() {
+									.Some(v) => v
+									.None => ""
+								}
+								.None => ""
+							}
+						}
+						out.Append("</")
+						out.Append(popped)
+						out.AppendByte(b'>')
 					}
 				}
 			}
@@ -396,16 +514,15 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 		}
 
 		// Opening tag <name ...>
-		if i + 1 < n && IsTagNameStart(html.ByteAt(i + 1)) {
+		if i + 1 < n && IsTagNameStart(bs[i + 1]) {
 			var j = i + 1
 			let nameStart = j
-			for j < n && IsTagNameChar(html.ByteAt(j)) {
+			for j < n && IsTagNameChar(bs[j]) {
 				j += 1
 			}
-			let tagLower = bytes.AsciiLower(html[nameStart..j])
-			let gt = FindGtOutsideQuotes(html, j)
-			let rawAttrs = if gt > j { html[j..gt] } else { "" }
-			let selfClosing = gt > j && html.ByteAt(gt - 1) == b'/'
+			let tagLower = AsciiLowerSlice(html, nameStart, j)
+			let gt = FindGtOutsideQuotes(bs, n, j)
+			let selfClosing = gt > j && bs[gt - 1] == b'/'
 			i = if gt < n { gt + 1 } else { n }
 
 			// Track nested raw-text/stripped elements.
@@ -430,72 +547,41 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 				continue
 			}
 
-			// Non-void HTML elements ignore `/>` in HTML5, so always balance them on `openTags`.
+			// Non-void HTML elements ignore `/>` in HTML5, so always balance them on the open stack.
 			let isVoid = IsVoidElement(tagLower)
-			if !isVoid && openTags.Len() + 1 > policy.maxDepth {
+			if !isVoid && depth + 1 > policy.maxDepth {
 				return .Err(SanitizeError.New(.NestingTooDeep, "HTML nesting depth exceeds maxDepth ${policy.maxDepth}"))
 			}
 
 			out.AppendByte(b'<')
 			out.Append(tagLower)
 
-			let parsedAttrs = ParseTagAttrs(rawAttrs)
-			var relWritten = false
-			var ai = 0
-			for ai < parsedAttrs.Len() {
-				if let .Some(attr) = parsedAttrs.Get(ai) {
-					if !policy.IsAttrAllowed(tagLower, attr.name) {
-						ai += 1
-						continue
-					}
-					if tagLower == "a" && attr.name == "rel" && policy.forceLinkRel.Len() > 0 {
-						ai += 1
-						continue
-					}
-					if attr.name == "style" {
-						let safeCss = SanitizeCssStyle(attr.value)
-						if safeCss.Len() > 0 {
-							out.Append(" style=\"")
-							out.Append(EscapeAttr(safeCss))
-							out.AppendByte(b'"')
-						}
-						ai += 1
-						continue
-					}
-					if IsUrlAttr(attr.name) {
-						if let .Some(safeUrl) = SanitizeUrlAttr(policy, attr.value) {
-							out.AppendByte(b' ')
-							out.Append(attr.name)
-							out.Append("=\"")
-							out.Append(EscapeAttr(safeUrl))
-							out.AppendByte(b'"')
-						}
-						ai += 1
-						continue
-					}
-					out.AppendByte(b' ')
-					out.Append(attr.name)
-					if attr.hasValue {
-						out.Append("=\"")
-						out.Append(EscapeAttr(DecodeHtmlEntities(attr.value)))
-						out.AppendByte(b'"')
-					}
-					if attr.name == "rel" {
-						relWritten = true
-					}
-				}
-				ai += 1
+			let relWritten = if gt > j {
+				EmitSafeTagAttrs(policy, tagLower, html, bs, j, gt, out)
+			} else {
+				false
 			}
 
 			if tagLower == "a" && policy.forceLinkRel.Len() > 0 && !relWritten {
 				out.Append(" rel=\"")
-				out.Append(EscapeAttr(policy.forceLinkRel))
+				EscapeTextInto(policy.forceLinkRel, out)
 				out.AppendByte(b'"')
 			}
 
 			out.AppendByte(b'>')
 			if !isVoid {
-				openTags.Push(tagLower)
+				if depth < 64 {
+					inlineStack[depth] = tagLower
+				} else {
+					match extraStack {
+						.Some(es) => es.Push(tagLower)
+						.None => {
+							let es: List[String] = [tagLower]
+							extraStack = .Some(es)
+						}
+					}
+				}
+				depth += 1
 			}
 			continue
 		}
@@ -508,14 +594,53 @@ fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
 	}
 
 	// Balance any unclosed open tags in LIFO order.
-	for openTags.Len() > 0 {
-		if let .Some(popped) = openTags.Pop() {
-			out.Append("</")
-			out.Append(popped)
-			out.AppendByte(b'>')
+	for depth > 0 {
+		depth -= 1
+		let popped = if depth < 64 {
+			inlineStack[depth]
+		} else {
+			match extraStack {
+				.Some(es) => match es.Pop() {
+					.Some(v) => v
+					.None => ""
+				}
+				.None => ""
+			}
 		}
+		out.Append("</")
+		out.Append(popped)
+		out.AppendByte(b'>')
 	}
 
+	.Ok(.())
+}
+
+fun SanitizeWithPolicyInto(policy: Policy, html: String, sb: StringBuilder) -> Unit ! SanitizeError {
+	if sb.Len() == 0 {
+		match SanitizeCoreInto(policy, html, sb) {
+			.Ok(_) => return .Ok(.())
+			.Err(e) => {
+				sb.Clear()
+				return .Err(e)
+			}
+		}
+	}
+	let tmp = StringBuilder.WithCapacity(html.Len() + 32)
+	try SanitizeCoreInto(policy, html, tmp)
+	sb.Append(tmp.Build())
+	.Ok(.())
+}
+
+fun SanitizeWithPolicy(policy: Policy, html: String) -> String ! SanitizeError {
+	let n = html.Len()
+	if n > policy.maxInputBytes {
+		return .Err(SanitizeError.New(.InputTooLarge, "input length ${n} exceeds maxInputBytes ${policy.maxInputBytes}"))
+	}
+	if n == 0 {
+		return .Ok("")
+	}
+	let out = StringBuilder.WithCapacity(n + 32)
+	try SanitizeCoreInto(policy, html, out)
 	.Ok(out.Build())
 }
 

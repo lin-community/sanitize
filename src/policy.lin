@@ -1,7 +1,5 @@
 //! Security policies and `PolicyBuilder` for `sanitize`.
 
-import bytes
-
 /// Default maximum accepted HTML input length in bytes (1 MiB).
 pub const MAX_INPUT_BYTES: I64 = 1048576
 
@@ -64,15 +62,21 @@ pub struct Policy {
 	pub allowSafeStyle: Bool
 	pub maxDepth: I64
 	pub maxInputBytes: I64
+	// Precomputed O(1) lookup indices built by `PolicyBuilder.Build()`; defaults keep direct struct construction valid.
+	hasIndex: Bool = false
+	allowedTagMap: Map[String, Bool] = [:]
+	stripTagMap: Map[String, Bool] = [:]
+	globalAttrMap: Map[String, Bool] = [:]
+	tagAttrMap: Map[String, List[String]] = [:]
+	schemeMap: Map[String, Bool] = [:]
 }
 
 fun ListContainsLower(list: List[String], needleLower: String) -> Bool {
+	let n = list.Len()
 	var i = 0
-	for i < list.Len() {
-		if let .Some(item) = list.Get(i) {
-			if item == needleLower {
-				return true
-			}
+	for i < n {
+		if list[i] == needleLower {
+			return true
 		}
 		i += 1
 	}
@@ -80,7 +84,7 @@ fun ListContainsLower(list: List[String], needleLower: String) -> Bool {
 }
 
 fun ListAddUniqueLower(list: List[String], raw: String) {
-	let low = bytes.AsciiLower(raw)
+	let low = AsciiLowerFast(raw)
 	if low.Len() == 0 {
 		return
 	}
@@ -97,14 +101,37 @@ fun DefaultStripContentTags() -> List[String] {
 	]
 }
 
+fun BuildStringSet(list: List[String]) -> Map[String, Bool] {
+	let m = Map[String, Bool].WithCapacity(list.Len() * 2 + 4)
+	var i = 0
+	let n = list.Len()
+	for i < n {
+		m.Set(list[i], true)
+		i += 1
+	}
+	m
+}
+
 def Policy {
 	/// Returns `true` if the lowercase element name is permitted.
 	pub fun IsTagAllowed(self, tagLower: String) -> Bool {
+		if self.hasIndex && self.allowedTags.Len() == self.allowedTagMap.Len() {
+			return match self.allowedTagMap.Get(tagLower) {
+				.Some(_) => true
+				.None => false
+			}
+		}
 		ListContainsLower(self.allowedTags, tagLower)
 	}
 
 	/// Returns `true` if the element and all content inside it must be discarded.
 	pub fun ShouldStripContent(self, tagLower: String) -> Bool {
+		if self.hasIndex && self.stripContentTags.Len() == self.stripTagMap.Len() {
+			return match self.stripTagMap.Get(tagLower) {
+				.Some(_) => true
+				.None => false
+			}
+		}
 		ListContainsLower(self.stripContentTags, tagLower)
 	}
 
@@ -121,15 +148,24 @@ def Policy {
 		if attrLower == "style" {
 			return self.allowSafeStyle
 		}
-		if ListContainsLower(self.globalAttrs, attrLower) {
+		if self.hasIndex && self.globalAttrs.Len() == self.globalAttrMap.Len() {
+			if let .Some(_) = self.globalAttrMap.Get(attrLower) {
+				return true
+			}
+		} else if ListContainsLower(self.globalAttrs, attrLower) {
 			return true
+		}
+		if self.hasIndex && self.tagAttrs.Len() == self.tagAttrMap.Len() {
+			if let .Some(attrs) = self.tagAttrMap.Get(tagLower) {
+				return ListContainsLower(attrs, attrLower)
+			}
+			return false
 		}
 		var i = 0
 		for i < self.tagAttrs.Len() {
-			if let .Some(rule) = self.tagAttrs.Get(i) {
-				if rule.tag == tagLower {
-					return ListContainsLower(rule.attrs, attrLower)
-				}
+			let rule = self.tagAttrs[i]
+			if rule.tag == tagLower {
+				return ListContainsLower(rule.attrs, attrLower)
 			}
 			i += 1
 		}
@@ -138,6 +174,12 @@ def Policy {
 
 	/// Returns `true` if a lowercase URL scheme is allowed by this policy.
 	pub fun IsSchemeAllowed(self, schemeLower: String) -> Bool {
+		if self.hasIndex && self.allowedSchemes.Len() == self.schemeMap.Len() {
+			return match self.schemeMap.Get(schemeLower) {
+				.Some(_) => true
+				.None => false
+			}
+		}
 		ListContainsLower(self.allowedSchemes, schemeLower)
 	}
 
@@ -152,6 +194,12 @@ def Policy {
 	/// Sanitizes `html` and returns a `SanitizeError` if size or depth caps are exceeded.
 	pub fun SanitizeChecked(self, html: String) -> String ! SanitizeError {
 		SanitizeWithPolicy(self, html)
+	}
+
+	/// Sanitizes `html` using this policy and appends the cleaned output into `sb`.
+	/// On error, any prior content in `sb` is left untouched.
+	pub fun SanitizeInto(self, html: String, sb: StringBuilder) -> Unit ! SanitizeError {
+		SanitizeWithPolicyInto(self, html, sb)
 	}
 }
 
@@ -192,11 +240,9 @@ def PolicyBuilder {
 	pub fun AllowElements(var self, tags: List[String]) {
 		var i = 0
 		for i < tags.Len() {
-			if let .Some(tag) = tags.Get(i) {
-				let low = bytes.AsciiLower(tag)
-				if low.Len() > 0 && !ListContainsLower(self.stripContentTags, low) {
-					ListAddUniqueLower(self.allowedTags, low)
-				}
+			let low = AsciiLowerFast(tags[i])
+			if low.Len() > 0 && !ListContainsLower(self.stripContentTags, low) {
+				ListAddUniqueLower(self.allowedTags, low)
 			}
 			i += 1
 		}
@@ -206,12 +252,10 @@ def PolicyBuilder {
 	pub fun AllowAttrs(var self, attrs: List[String]) {
 		var i = 0
 		for i < attrs.Len() {
-			if let .Some(attr) = attrs.Get(i) {
-				let low = bytes.AsciiLower(attr)
-				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-						low != "srcdoc" && low != "xmlns" && low != "formaction" {
-					ListAddUniqueLower(self.globalAttrs, low)
-				}
+			let low = AsciiLowerFast(attrs[i])
+			if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+					low != "srcdoc" && low != "xmlns" && low != "formaction" {
+				ListAddUniqueLower(self.globalAttrs, low)
 			}
 			i += 1
 		}
@@ -219,18 +263,16 @@ def PolicyBuilder {
 
 	/// Permits the given attributes on a specific element name.
 	pub fun AllowAttrsOn(var self, tag: String, attrs: List[String]) {
-		let tagLow = bytes.AsciiLower(tag)
+		let tagLow = AsciiLowerFast(tag)
 		if tagLow.Len() == 0 {
 			return
 		}
 		var foundIdx: I64 = -1
 		var i = 0
 		for i < self.tagAttrs.Len() {
-			if let .Some(rule) = self.tagAttrs.Get(i) {
-				if rule.tag == tagLow {
-					foundIdx = i
-					break
-				}
+			if self.tagAttrs[i].tag == tagLow {
+				foundIdx = i
+				break
 			}
 			i += 1
 		}
@@ -238,29 +280,24 @@ def PolicyBuilder {
 			let list: List[String] = []
 			var j = 0
 			for j < attrs.Len() {
-				if let .Some(attr) = attrs.Get(j) {
-					let low = bytes.AsciiLower(attr)
-					if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-							low != "srcdoc" && low != "xmlns" && low != "formaction" {
-						ListAddUniqueLower(list, low)
-					}
+				let low = AsciiLowerFast(attrs[j])
+				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+						low != "srcdoc" && low != "xmlns" && low != "formaction" {
+					ListAddUniqueLower(list, low)
 				}
 				j += 1
 			}
 			self.tagAttrs.Push(TagAttrRule{ tag: tagLow; attrs: list })
 		} else {
-			if let .Some(rule) = self.tagAttrs.Get(foundIdx) {
-				var j = 0
-				for j < attrs.Len() {
-					if let .Some(attr) = attrs.Get(j) {
-						let low = bytes.AsciiLower(attr)
-						if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-								low != "srcdoc" && low != "xmlns" && low != "formaction" {
-							ListAddUniqueLower(rule.attrs, low)
-						}
-					}
-					j += 1
+			let rule = self.tagAttrs[foundIdx]
+			var j = 0
+			for j < attrs.Len() {
+				let low = AsciiLowerFast(attrs[j])
+				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
+						low != "srcdoc" && low != "xmlns" && low != "formaction" {
+					ListAddUniqueLower(rule.attrs, low)
 				}
+				j += 1
 			}
 		}
 	}
@@ -270,11 +307,9 @@ def PolicyBuilder {
 		let next: List[String] = []
 		var i = 0
 		for i < schemes.Len() {
-			if let .Some(s) = schemes.Get(i) {
-				let low = bytes.AsciiLower(s)
-				if low != "javascript" && low != "vbscript" && low != "livescript" && low != "mocha" {
-					ListAddUniqueLower(next, low)
-				}
+			let low = AsciiLowerFast(schemes[i])
+			if low != "javascript" && low != "vbscript" && low != "livescript" && low != "mocha" {
+				ListAddUniqueLower(next, low)
 			}
 			i += 1
 		}
@@ -319,6 +354,13 @@ def PolicyBuilder {
 
 	/// Finalizes and returns the configured `Policy`.
 	pub fun Build(self) -> Policy {
+		let tagAttrMap = Map[String, List[String]].WithCapacity(self.tagAttrs.Len() * 2 + 4)
+		var i = 0
+		for i < self.tagAttrs.Len() {
+			let rule = self.tagAttrs[i]
+			tagAttrMap.Set(rule.tag, rule.attrs)
+			i += 1
+		}
 		Policy{
 			allowedTags: self.allowedTags
 			stripContentTags: self.stripContentTags
@@ -331,6 +373,12 @@ def PolicyBuilder {
 			allowSafeStyle: self.allowSafeStyle
 			maxDepth: self.maxDepth
 			maxInputBytes: self.maxInputBytes
+			hasIndex: true
+			allowedTagMap: BuildStringSet(self.allowedTags)
+			stripTagMap: BuildStringSet(self.stripContentTags)
+			globalAttrMap: BuildStringSet(self.globalAttrs)
+			tagAttrMap: tagAttrMap
+			schemeMap: BuildStringSet(self.allowedSchemes)
 		}
 	}
 }

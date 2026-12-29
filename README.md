@@ -31,7 +31,25 @@ builder.AllowAttrsOn("a", ["href"])
 builder.ForceLinkRel("noopener noreferrer nofollow")
 let policy = builder.Build()
 let checked = policy.SanitizeChecked("<p><strong>Safe</strong></p>")
+
+let sb = StringBuilder.New()
+_ = policy.SanitizeInto("<p><strong>Zero-alloc reuse</strong></p>", sb)
 ```
+
+## Benchmarks
+
+Measured with official `Lin 0.22.0-rc.1` on `aarch64-macos` (`0 unsafe`, pure Lin):
+
+```bash
+lin bench --opt speed --samples 5 --time 200ms .
+```
+
+| Benchmark | Median (`0.1.1` -> `0.1.2`) | Throughput | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `BenchSanitizeUgcArticle` | 7.9 µs -> **4.7 µs** (1.68x) | 30.5 MB/s | 218 B (was 1.3 KB) | 2 (was 21) |
+| `BenchSanitizeUgcArticleInto` | **4.4 µs** (1.80x) | 32.6 MB/s | **0 B** | **0** |
+| `BenchSanitizeRichTextTable` | 16.7 µs -> **7.2 µs** (2.32x) | 30.4 MB/s | 345 B (was 2.2 KB) | 2 (was 40) |
+| `BenchSanitizeRichTextTableInto` | **7.0 µs** (2.39x) | 31.5 MB/s | **0 B** | **0** |
 
 ## License
 

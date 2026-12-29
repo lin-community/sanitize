@@ -1,11 +1,47 @@
 //! HTML entity decoding, escaping, URL normalization, and safe CSS subset filtering.
 
-import bytes
-
+@Inline
+@NoGC
 fun IsAsciiDigit(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
+@Inline
+@NoGC
+fun ToAsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+}
+
+/// Returns a zero-copy slice of `s[start..end]` when it already contains no ASCII uppercase bytes,
+/// otherwise allocates a lowercased copy.
+fun AsciiLowerSlice(s: String, start: I64, end: I64) -> String {
+	let bs = s.Bytes()
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			let sb = StringBuilder.WithCapacity(end - start)
+			if i > start {
+				sb.AppendSlice(bs[start..i])
+			}
+			var j = i
+			for j < end {
+				sb.AppendByte(ToAsciiLowerByte(bs[j]))
+				j += 1
+			}
+			return sb.Build()
+		}
+		i += 1
+	}
+	s.Slice(start, end)
+}
+
+fun AsciiLowerFast(s: String) -> String {
+	AsciiLowerSlice(s, 0, s.Len())
+}
+
+@Inline
+@NoGC
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -41,6 +77,10 @@ fun AppendCodePointUtf8(var sb: StringBuilder, cp: I64) {
 }
 
 fun DecodeNamedEntity(nameLower: String) -> ?U8 {
+	let n = nameLower.Len()
+	if n < 2 || n > 7 {
+		return .None
+	}
 	if nameLower == "amp" {
 		return .Some(b'&')
 	}
@@ -91,24 +131,41 @@ fun DecodeNamedEntity(nameLower: String) -> ?U8 {
 
 /// Decodes HTML numeric (`&#106;`, `&#x6a;`, even without trailing `;`) and common named entities.
 pub fun DecodeHtmlEntities(input: String) -> String {
-	let n = input.Len()
+	let bs = input.Bytes()
+	let n = bs.Len()
 	if n == 0 {
 		return ""
 	}
-	var sb = StringBuilder.New()
-	var i = 0
+	// Fast path: zero allocations when input contains no '&'.
+	var firstAmp: I64 = -1
+	var scan = 0
+	for scan < n {
+		if bs[scan] == b'&' {
+			firstAmp = scan
+			break
+		}
+		scan += 1
+	}
+	if firstAmp < 0 {
+		return input
+	}
+	var sb = StringBuilder.WithCapacity(n)
+	if firstAmp > 0 {
+		sb.AppendSlice(bs[0..firstAmp])
+	}
+	var i = firstAmp
 	for i < n {
-		let b = input.ByteAt(i)
+		let b = bs[i]
 		if b != b'&' || i + 1 >= n {
 			sb.AppendByte(b)
 			i += 1
 			continue
 		}
 		// Numeric entity: &#... or &#x...
-		if input.ByteAt(i + 1) == b'#' && i + 2 < n {
+		if bs[i + 1] == b'#' && i + 2 < n {
 			var j = i + 2
 			var isHex = false
-			if input.ByteAt(j) == b'x' || input.ByteAt(j) == b'X' {
+			if bs[j] == b'x' || bs[j] == b'X' {
 				isHex = true
 				j += 1
 			}
@@ -116,7 +173,7 @@ pub fun DecodeHtmlEntities(input: String) -> String {
 			var cp: I64 = 0
 			var overflow = false
 			for j < n {
-				let c = input.ByteAt(j)
+				let c = bs[j]
 				if isHex {
 					let hv = HexVal(c)
 					if hv < 0 {
@@ -143,7 +200,7 @@ pub fun DecodeHtmlEntities(input: String) -> String {
 			}
 			if j > startDigits {
 				// Consume optional trailing semicolon (all leading zeros were already consumed).
-				if j < n && input.ByteAt(j) == b';' {
+				if j < n && bs[j] == b';' {
 					j += 1
 				}
 				if !overflow {
@@ -158,7 +215,7 @@ pub fun DecodeHtmlEntities(input: String) -> String {
 			let limit = if i + 18 < n { i + 18 } else { n }
 			var foundSemi = false
 			for j < limit {
-				let c = input.ByteAt(j)
+				let c = bs[j]
 				if c == b';' {
 					foundSemi = true
 					break
@@ -169,7 +226,7 @@ pub fun DecodeHtmlEntities(input: String) -> String {
 				j += 1
 			}
 			if foundSemi && j > i + 1 {
-				let nameLower = bytes.AsciiLower(input[i + 1..j])
+				let nameLower = AsciiLowerSlice(input, i + 1, j)
 				if let .Some(ch) = DecodeNamedEntity(nameLower) {
 					sb.AppendByte(ch)
 					i = j + 1
@@ -198,48 +255,86 @@ pub fun NormalizeForUrlCheck(raw: String) -> String {
 		cur = next
 		pass += 1
 	}
-	let sb = StringBuilder.New()
-	var i = 0
-	let n = cur.Len()
+	let bs = cur.Bytes()
+	let n = bs.Len()
+	// Fast path: already normalized (no control/space/uppercase bytes).
+	var needsTransform = false
+	var scan = 0
+	for scan < n {
+		let b = bs[scan]
+		if b <= 0x20u8 || b == 0x7Fu8 || (b >= b'A' && b <= b'Z') {
+			needsTransform = true
+			break
+		}
+		scan += 1
+	}
+	if !needsTransform {
+		return cur
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	if scan > 0 {
+		sb.AppendSlice(bs[0..scan])
+	}
+	var i = scan
 	for i < n {
-		let b = cur.ByteAt(i)
+		let b = bs[i]
 		if b <= 0x20u8 || b == 0x7Fu8 {
 			i += 1
 			continue
 		}
-		if b >= b'A' && b <= b'Z' {
-			sb.AppendByte(b + 32u8)
-		} else {
-			sb.AppendByte(b)
-		}
+		sb.AppendByte(ToAsciiLowerByte(b))
 		i += 1
 	}
 	sb.Build()
 }
 
-/// Escapes HTML text content (`&`, `<`, `>`, `"`, `'`).
-pub fun EscapeText(s: String) -> String {
-	let sb = StringBuilder.New()
+/// Appends HTML-escaped text (`&`, `<`, `>`, `"`, `'`) into `sb` using bulk slice copies.
+pub fun EscapeTextInto(s: String, sb: StringBuilder) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var chunkStart = 0
 	var i = 0
-	let n = s.Len()
 	for i < n {
-		let b = s.ByteAt(i)
-		if b == b'&' {
-			sb.Append("&amp;")
-		} else if b == b'<' {
-			sb.Append("&lt;")
-		} else if b == b'>' {
-			sb.Append("&gt;")
-		} else if b == b'"' {
-			sb.Append("&quot;")
-		} else if b == b'\'' {
-			sb.Append("&#39;")
-		} else {
-			sb.AppendByte(b)
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			if i > chunkStart {
+				sb.AppendSlice(bs[chunkStart..i])
+			}
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else if b == b'>' {
+				sb.Append("&gt;")
+			} else if b == b'"' {
+				sb.Append("&quot;")
+			} else {
+				sb.Append("&#39;")
+			}
+			chunkStart = i + 1
 		}
 		i += 1
 	}
-	sb.Build()
+	if chunkStart < n {
+		sb.AppendSlice(bs[chunkStart..n])
+	}
+}
+
+/// Escapes HTML text content (`&`, `<`, `>`, `"`, `'`).
+pub fun EscapeText(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			let sb = StringBuilder.WithCapacity(n + 16)
+			EscapeTextInto(s, sb)
+			return sb.Build()
+		}
+		i += 1
+	}
+	s
 }
 
 /// Escapes an HTML attribute value (same minimal safe escaping as text).
@@ -248,40 +343,80 @@ pub fun EscapeAttr(s: String) -> String {
 }
 
 fun TrimAsciiSlice(s: String) -> String {
+	let bs = s.Bytes()
 	var start = 0
-	var end = s.Len()
-	for start < end && s.ByteAt(start) <= 0x20u8 {
+	var end = bs.Len()
+	for start < end && bs[start] <= 0x20u8 {
 		start += 1
 	}
-	for end > start && s.ByteAt(end - 1) <= 0x20u8 {
+	for end > start && bs[end - 1] <= 0x20u8 {
 		end -= 1
 	}
-	s[start..end]
+	s.Slice(start, end)
 }
 
-fun ContainsAsciiInsensitive(haystack: String, needleLower: String) -> Bool {
-	let hayLower = bytes.AsciiLower(haystack)
-	let hn = hayLower.Len()
-	let nn = needleLower.Len()
+@NoGC
+fun ContainsBytesExact(hay: Slice[U8], needle: Slice[U8]) -> Bool {
+	let hn = hay.Len()
+	let nn = needle.Len()
 	if nn == 0 {
 		return true
 	}
 	if nn > hn {
 		return false
 	}
+	let first = needle[0]
 	var i = 0
-	for i <= hn - nn {
-		var ok = true
-		var j = 0
-		for j < nn {
-			if hayLower.ByteAt(i + j) != needleLower.ByteAt(j) {
-				ok = false
-				break
+	let last = hn - nn
+	for i <= last {
+		if hay[i] == first {
+			var j = 1
+			var ok = true
+			for j < nn {
+				if hay[i + j] != needle[j] {
+					ok = false
+					break
+				}
+				j += 1
 			}
-			j += 1
+			if ok {
+				return true
+			}
 		}
-		if ok {
-			return true
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun ContainsAsciiInsensitive(haystack: String, needleLower: String) -> Bool {
+	let hay = haystack.Bytes()
+	let needle = needleLower.Bytes()
+	let hn = hay.Len()
+	let nn = needle.Len()
+	if nn == 0 {
+		return true
+	}
+	if nn > hn {
+		return false
+	}
+	let first = needle[0]
+	var i = 0
+	let last = hn - nn
+	for i <= last {
+		if ToAsciiLowerByte(hay[i]) == first {
+			var j = 1
+			var ok = true
+			for j < nn {
+				if ToAsciiLowerByte(hay[i + j]) != needle[j] {
+					ok = false
+					break
+				}
+				j += 1
+			}
+			if ok {
+				return true
+			}
 		}
 		i += 1
 	}
@@ -289,28 +424,68 @@ fun ContainsAsciiInsensitive(haystack: String, needleLower: String) -> Bool {
 }
 
 fun IsSafeCssProperty(propLower: String) -> Bool {
-	propLower == "color" || propLower == "background-color" || propLower == "text-align" ||
-		propLower == "font-weight" || propLower == "font-style" || propLower == "text-decoration" ||
-		propLower == "font-size" || propLower == "margin" || propLower == "margin-top" ||
-		propLower == "margin-right" || propLower == "margin-bottom" || propLower == "margin-left" ||
-		propLower == "padding" || propLower == "padding-top" || propLower == "padding-right" ||
-		propLower == "padding-bottom" || propLower == "padding-left" || propLower == "border" ||
-		propLower == "width" || propLower == "height" || propLower == "vertical-align" ||
-		propLower == "white-space"
+	let n = propLower.Len()
+	if n < 5 || n > 16 {
+		return false
+	}
+	let b0 = propLower.ByteAt(0)
+	if b0 == b'c' {
+		return propLower == "color"
+	}
+	if b0 == b'b' {
+		return propLower == "background-color" || propLower == "border"
+	}
+	if b0 == b't' {
+		return propLower == "text-align" || propLower == "text-decoration"
+	}
+	if b0 == b'f' {
+		return propLower == "font-weight" || propLower == "font-style" || propLower == "font-size"
+	}
+	if b0 == b'm' {
+		return propLower == "margin" || propLower == "margin-top" || propLower == "margin-right" ||
+			propLower == "margin-bottom" || propLower == "margin-left"
+	}
+	if b0 == b'p' {
+		return propLower == "padding" || propLower == "padding-top" || propLower == "padding-right" ||
+			propLower == "padding-bottom" || propLower == "padding-left"
+	}
+	if b0 == b'w' {
+		return propLower == "width" || propLower == "white-space"
+	}
+	if b0 == b'h' {
+		return propLower == "height"
+	}
+	if b0 == b'v' {
+		return propLower == "vertical-align"
+	}
+	false
 }
 
 fun CompactCssLower(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	let n = s.Len()
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var needsCompact = false
+	var scan = 0
+	for scan < n {
+		let b = bs[scan]
+		if b <= 0x20u8 || b == 0x7Fu8 || (b >= b'A' && b <= b'Z') {
+			needsCompact = true
+			break
+		}
+		scan += 1
+	}
+	if !needsCompact {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	if scan > 0 {
+		sb.AppendSlice(bs[0..scan])
+	}
+	var i = scan
 	for i < n {
-		let b = s.ByteAt(i)
+		let b = bs[i]
 		if b > 0x20u8 && b != 0x7Fu8 {
-			if b >= b'A' && b <= b'Z' {
-				sb.AppendByte(b + 32u8)
-			} else {
-				sb.AppendByte(b)
-			}
+			sb.AppendByte(ToAsciiLowerByte(b))
 		}
 		i += 1
 	}
@@ -328,39 +503,49 @@ fun IsSafeCssValue(rawVal: String) -> Bool {
 		val = next
 		pass += 1
 	}
-	let n = val.Len()
+	let bs = val.Bytes()
+	let n = bs.Len()
 	if n == 0 || n > 128 {
 		return false
 	}
+	var hasDangerTrigger = false
 	var i = 0
 	for i < n {
-		let b = val.ByteAt(i)
+		let b = bs[i]
 		// Reject backslashes, control chars, angle brackets, quotes, braces, and semicolons.
 		if b < 0x20u8 || b == 0x7Fu8 || b == b'\\' || b == b'<' || b == b'>' || b == b'{' ||
 				b == b'}' || b == b';' || b == b'"' || b == b'\'' {
 			return false
 		}
+		if b == b'(' || b == b':' || b == b'@' || b == b'/' || b == b'-' {
+			hasDangerTrigger = true
+		}
 		i += 1
+	}
+	// If none of '(', ':', '@', '/', '-' appear in the value, none of the blocked CSS tokens
+	// (`url(`, `expression(`, `javascript:`, `vbscript:`, `data:`, `behavior:`, `@import`,
+	// `-moz-binding`, `binding:`, `/*`, `*/`) can possibly occur.
+	if !hasDangerTrigger {
+		return true
 	}
 	// Block known CSS injection vectors even when whitespace-separated (e.g. `expression (1)` or `url (x)`).
 	let compact = CompactCssLower(val)
-	if ContainsAsciiInsensitive(compact, "url(") ||
-			ContainsAsciiInsensitive(compact, "expression(") ||
-			ContainsAsciiInsensitive(compact, "javascript:") ||
-			ContainsAsciiInsensitive(compact, "vbscript:") ||
-			ContainsAsciiInsensitive(compact, "data:") ||
-			ContainsAsciiInsensitive(compact, "behavior:") ||
-			ContainsAsciiInsensitive(compact, "@import") ||
-			ContainsAsciiInsensitive(compact, "-moz-binding") ||
-			ContainsAsciiInsensitive(compact, "binding:") ||
-			ContainsAsciiInsensitive(compact, "/*") || ContainsAsciiInsensitive(compact, "*/") {
+	let cb = compact.Bytes()
+	if ContainsBytesExact(cb, b"url(") || ContainsBytesExact(cb, b"expression(") ||
+			ContainsBytesExact(cb, b"javascript:") || ContainsBytesExact(cb, b"vbscript:") ||
+			ContainsBytesExact(cb, b"data:") || ContainsBytesExact(cb, b"behavior:") ||
+			ContainsBytesExact(cb, b"@import") || ContainsBytesExact(cb, b"-moz-binding") ||
+			ContainsBytesExact(cb, b"binding:") || ContainsBytesExact(cb, b"/*") ||
+			ContainsBytesExact(cb, b"*/") {
 		return false
 	}
 	true
 }
 
-/// Filters an inline `style` attribute value down to a safe subset of CSS declarations.
-pub fun SanitizeCssStyle(raw: String) -> String {
+/// Appends sanitized CSS declarations from `raw` directly into `sb` (`prop: val; ...`),
+/// escaping HTML attribute characters when `escapeHtml` is true, and returns the number of
+/// safe declarations emitted.
+fun SanitizeCssStyleInto(raw: String, sb: StringBuilder, escapeHtml: Bool, attrPrefix: Bool) -> I64 {
 	var decoded = raw
 	var pass = 0
 	for pass < 4 {
@@ -371,48 +556,83 @@ pub fun SanitizeCssStyle(raw: String) -> String {
 		decoded = next
 		pass += 1
 	}
-	if ContainsAsciiInsensitive(decoded, "/*") || ContainsAsciiInsensitive(decoded, "\\") {
-		return ""
+	let bs = decoded.Bytes()
+	if ContainsBytesExact(bs, b"/*") || ContainsBytesExact(bs, b"\\") {
+		return 0
 	}
-	let sb = StringBuilder.New()
+	let n = bs.Len()
 	var emitted = 0
-	let n = decoded.Len()
 	var i = 0
 	for i < n {
 		let start = i
-		for i < n && decoded.ByteAt(i) != b';' {
+		for i < n && bs[i] != b';' {
 			i += 1
 		}
-		let decl = TrimAsciiSlice(decoded[start..i])
+		var dStart = start
+		var dEnd = i
 		if i < n {
 			i += 1
 		}
-		if decl.Len() == 0 {
+		for dStart < dEnd && bs[dStart] <= 0x20u8 {
+			dStart += 1
+		}
+		for dEnd > dStart && bs[dEnd - 1] <= 0x20u8 {
+			dEnd -= 1
+		}
+		if dStart >= dEnd {
 			continue
 		}
 		var colon: I64 = -1
-		var k = 0
-		for k < decl.Len() {
-			if decl.ByteAt(k) == b':' {
+		var k = dStart
+		for k < dEnd {
+			if bs[k] == b':' {
 				colon = k
 				break
 			}
 			k += 1
 		}
-		if colon <= 0 || colon + 1 >= decl.Len() {
+		if colon <= dStart || colon + 1 >= dEnd {
 			continue
 		}
-		let prop = bytes.AsciiLower(TrimAsciiSlice(decl[0..colon]))
-		let val = TrimAsciiSlice(decl[colon + 1..decl.Len()])
+		var pEnd = colon
+		for pEnd > dStart && bs[pEnd - 1] <= 0x20u8 {
+			pEnd -= 1
+		}
+		var vStart = colon + 1
+		for vStart < dEnd && bs[vStart] <= 0x20u8 {
+			vStart += 1
+		}
+		let prop = AsciiLowerSlice(decoded, dStart, pEnd)
+		let val = decoded.Slice(vStart, dEnd)
 		if IsSafeCssProperty(prop) && IsSafeCssValue(val) {
-			if emitted > 0 {
+			if emitted == 0 {
+				if attrPrefix {
+					sb.Append(" style=\"")
+				}
+			} else {
 				sb.Append("; ")
 			}
 			sb.Append(prop)
 			sb.Append(": ")
-			sb.Append(val)
+			if escapeHtml {
+				EscapeTextInto(val, sb)
+			} else {
+				sb.Append(val)
+			}
 			emitted += 1
 		}
+	}
+	if emitted > 0 && attrPrefix {
+		sb.AppendByte(b'"')
+	}
+	emitted
+}
+
+/// Filters an inline `style` attribute value down to a safe subset of CSS declarations.
+pub fun SanitizeCssStyle(raw: String) -> String {
+	let sb = StringBuilder.WithCapacity(raw.Len())
+	if SanitizeCssStyleInto(raw, sb, false, false) == 0 {
+		return ""
 	}
 	sb.Build()
 }

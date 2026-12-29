@@ -297,3 +297,79 @@ fun TestSanitizeConcurrentRace(t: ^testing.Test) {
 		t.Assert(task.Join(), "concurrent sanitize worker failed")
 	}
 }
+
+@Test
+fun TestSanitizeIntoAndEscapeTextIntoParityAndAtomicity(t: ^testing.Test) {
+	let ugc = UgcPolicy()
+	let rich = RichTextPolicy()
+
+	// SanitizeInto parity on empty sb (fast direct path) & prefix-preserving sb
+	let sample = #"<p>Hi <strong>Lin</strong> & <a href="https://example.com">docs</a></p><script>alert(1)</script>"#
+	let expected = ugc.Sanitize(sample)
+	let sb1 = StringBuilder.New()
+	match ugc.SanitizeInto(sample, sb1) {
+		.Ok(_) => t.Equal(sb1.Build(), expected)
+		.Err(e) => t.Fail("SanitizeInto failed: " + e.ToString())
+	}
+	let sbPre = StringBuilder.New()
+	sbPre.Append("PRE:")
+	match ugc.SanitizeInto(sample, sbPre) {
+		.Ok(_) => t.Equal(sbPre.Build(), "PRE:" + expected)
+		.Err(e) => t.Fail("SanitizeInto prefixed failed: " + e.ToString())
+	}
+
+	// SanitizeInto error atomicity: NestingTooDeep & InputTooLarge leave sb untouched/empty
+	var b = PolicyBuilder.New()
+	b.AllowElements(["div"])
+	b.MaxDepth(2)
+	b.MaxInputBytes(64)
+	let tight = b.Build()
+	let sbErrEmpty = StringBuilder.New()
+	match tight.SanitizeInto("<div><div><div>boom</div></div></div>", sbErrEmpty) {
+		.Ok(_) => t.Fail("expected NestingTooDeep")
+		.Err(e) => {
+			t.Equal(e.kind.Name(), "NestingTooDeep")
+			t.Equal(sbErrEmpty.Len(), 0)
+		}
+	}
+	let sbErrPre = StringBuilder.New()
+	sbErrPre.Append("KEEP")
+	match tight.SanitizeInto("<div><div><div>boom</div></div></div>", sbErrPre) {
+		.Ok(_) => t.Fail("expected NestingTooDeep on prefixed sb")
+		.Err(e) => {
+			t.Equal(e.kind.Name(), "NestingTooDeep")
+			t.Equal(sbErrPre.Build(), "KEEP")
+		}
+	}
+
+	// Direct-constructed Policy (without PolicyBuilder index) still works identically
+	let manual = Policy{
+		allowedTags: ["p", "a"]
+		stripContentTags: ["script"]
+		globalAttrs: ["title"]
+		tagAttrs: [TagAttrRule{ tag: "a"; attrs: ["href"] }]
+		allowedSchemes: ["https"]
+		forceLinkRel: "noopener"
+		allowRelativeUrls: false
+		allowDataImages: false
+		allowSafeStyle: false
+		maxDepth: 16
+		maxInputBytes: 1024
+	}
+	t.Equal(
+		manual.Sanitize(#"<p title="hi"><a href="https://ok.test">x</a><script>evil()</script></p>"#),
+		#"<p title="hi"><a href="https://ok.test" rel="noopener">x</a></p>"#,
+	)
+
+	// EscapeTextInto parity + rich table SanitizeInto parity
+	let sbEsc = StringBuilder.New()
+	sbEsc.Append(">>")
+	EscapeTextInto(#"a & <b> "c" 'd'"#, sbEsc)
+	t.Equal(sbEsc.Build(), ">>" + EscapeText(#"a & <b> "c" 'd'"#))
+	let table = #"<table><tr><td style="color: green; width: expression (1)">Alice</td></tr></table>"#
+	let sbTbl = StringBuilder.New()
+	match rich.SanitizeInto(table, sbTbl) {
+		.Ok(_) => t.Equal(sbTbl.Build(), rich.Sanitize(table))
+		.Err(e) => t.Fail("rich SanitizeInto failed: " + e.ToString())
+	}
+}

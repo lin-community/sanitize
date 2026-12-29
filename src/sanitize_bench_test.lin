@@ -23,3 +23,33 @@ fun BenchSanitizeRichTextTable(b: ^testing.Bench) {
 		b.Keep(out.Len())
 	}
 }
+
+@Bench
+fun BenchSanitizeUgcArticleInto(b: ^testing.Bench) {
+	let policy = UgcPolicy()
+	let sample = #"<p>Welcome to <strong>Lin</strong>! Read <a href="https://example.com/docs">docs</a>.</p><script>alert(1)</script><ul><li>Fast</li><li>Safe</li></ul>"#
+	let sb = StringBuilder.WithCapacity(256)
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		sb.Clear()
+		match policy.SanitizeInto(sample, sb) {
+			.Ok(_) => b.Keep(sb.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSanitizeRichTextTableInto(b: ^testing.Bench) {
+	let policy = RichTextPolicy()
+	let sample = #"<table><thead><tr><th>Name</th><th>Score</th></tr></thead><tbody><tr><td style="color: green">Alice</td><td style="text-align: right">98</td></tr><tr><td>Bob</td><td style="width: expression(alert(1))">95</td></tr></tbody></table>"#
+	let sb = StringBuilder.WithCapacity(512)
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		sb.Clear()
+		match policy.SanitizeInto(sample, sb) {
+			.Ok(_) => b.Keep(sb.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
