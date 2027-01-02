@@ -1,6 +1,6 @@
 [package]
 name = "sanitize"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin whitelist HTML sanitizer with Strict, UGC, and RichText policies, custom PolicyBuilder, entity/control-char URL scheme defense, CSS subset filter, and nesting/size bomb caps."

@@ -1,0 +1,325 @@
+//! HTML tag/attribute classification, URL scheme validation, and attribute emission.
+
+import url
+
+@Inline
+@NoGC
+fun IsTagNameStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+@Inline
+@NoGC
+fun IsTagNameChar(b: U8) -> Bool {
+	IsTagNameStart(b) || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b':'
+}
+
+@Inline
+@NoGC
+fun IsAttrNameChar(b: U8) -> Bool {
+	IsTagNameChar(b) || b == b'.'
+}
+
+@Inline
+@NoGC
+fun IsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0Cu8
+}
+
+fun IsVoidElement(tagLower: String) -> Bool {
+	let n = tagLower.Len()
+	if n < 2 || n > 6 {
+		return false
+	}
+	let b0 = tagLower.ByteAt(0)
+	if b0 == b'b' {
+		return tagLower == "br" || tagLower == "base"
+	}
+	if b0 == b'h' {
+		return tagLower == "hr"
+	}
+	if b0 == b'i' {
+		return tagLower == "img" || tagLower == "input"
+	}
+	if b0 == b'a' {
+		return tagLower == "area"
+	}
+	if b0 == b'c' {
+		return tagLower == "col"
+	}
+	if b0 == b'e' {
+		return tagLower == "embed"
+	}
+	if b0 == b'l' {
+		return tagLower == "link"
+	}
+	if b0 == b'm' {
+		return tagLower == "meta"
+	}
+	if b0 == b'p' {
+		return tagLower == "param"
+	}
+	if b0 == b's' {
+		return tagLower == "source"
+	}
+	if b0 == b't' {
+		return tagLower == "track"
+	}
+	if b0 == b'w' {
+		return tagLower == "wbr"
+	}
+	false
+}
+
+fun IsForeignSelfClosingTag(tagLower: String) -> Bool {
+	tagLower == "svg" || tagLower == "math"
+}
+
+fun IsUrlAttr(attrLower: String) -> Bool {
+	let n = attrLower.Len()
+	if n < 3 || n > 10 {
+		return false
+	}
+	let b0 = attrLower.ByteAt(0)
+	if b0 == b'h' {
+		return attrLower == "href"
+	}
+	if b0 == b's' {
+		return attrLower == "src"
+	}
+	if b0 == b'c' {
+		return attrLower == "cite"
+	}
+	if b0 == b'p' {
+		return attrLower == "poster" || attrLower == "ping"
+	}
+	if b0 == b'a' {
+		return attrLower == "action"
+	}
+	if b0 == b'f' {
+		return attrLower == "formaction"
+	}
+	if b0 == b'x' {
+		return attrLower == "xlink:href"
+	}
+	if b0 == b'b' {
+		return attrLower == "background"
+	}
+	if b0 == b'l' {
+		return attrLower == "longdesc" || attrLower == "lowsrc"
+	}
+	if b0 == b'd' {
+		return attrLower == "dynsrc" || attrLower == "data"
+	}
+	false
+}
+
+fun HasSafeDataImagePrefix(normLower: String) -> Bool {
+	normLower.StartsWith("data:image/png;base64,") ||
+		normLower.StartsWith("data:image/jpeg;base64,") ||
+		normLower.StartsWith("data:image/jpg;base64,") ||
+		normLower.StartsWith("data:image/gif;base64,") ||
+		normLower.StartsWith("data:image/webp;base64,")
+}
+
+fun CleanDecodedUrlNoControl(decoded: String) -> ?String {
+	let bs = decoded.Bytes()
+	let tn = bs.Len()
+	var start = 0
+	for start < tn && bs[start] <= 0x20u8 {
+		start += 1
+	}
+	var end = tn
+	for end > start && bs[end - 1] <= 0x20u8 {
+		end -= 1
+	}
+	if start >= end {
+		return .None
+	}
+	var k = start
+	for k < end {
+		let cb = bs[k]
+		if cb < 0x20u8 || cb == 0x7Fu8 {
+			return .None
+		}
+		k += 1
+	}
+	.Some(decoded.Slice(start, end))
+}
+
+/// Validates and returns a safe URL string, or `Option.None` if blocked.
+fun SanitizeUrlAttr(policy: Policy, rawVal: String) -> ?String {
+	let trimmedRaw = DecodeHtmlEntities(rawVal)
+	let norm = if trimmedRaw == rawVal {
+		FoldUrlCheckBytes(trimmedRaw)
+	} else {
+		var cur = trimmedRaw
+		var pass = 1
+		for pass < 4 {
+			let next = DecodeHtmlEntities(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+			pass += 1
+		}
+		FoldUrlCheckBytes(cur)
+	}
+	let normBytes = norm.Bytes()
+	let nn = normBytes.Len()
+	if nn == 0 {
+		return .None
+	}
+	// Block any backslash obfuscation before authority/scheme checks (`\\evil`, `/\evil`, `\evil`).
+	if normBytes[0] == b'\\' || (nn >= 2 && normBytes[0] == b'/' && normBytes[1] == b'\\') {
+		return .None
+	}
+	// Find whether a scheme separator ':' appears before '/', '?', '#'.
+	var hasColon = false
+	var i = 0
+	for i < nn {
+		let b = normBytes[i]
+		if b == b':' {
+			hasColon = true
+			break
+		}
+		if b == b'/' || b == b'?' || b == b'#' {
+			break
+		}
+		i += 1
+	}
+	if hasColon {
+		if norm.StartsWith("data:") {
+			if policy.allowDataImages && HasSafeDataImagePrefix(norm) {
+				return CleanDecodedUrlNoControl(trimmedRaw)
+			}
+			return .None
+		}
+		// Parse normalized URL through `lin-community/url` to verify scheme structure.
+		match url.Parse(norm) {
+			.Ok(parsed) => {
+				let scheme = AsciiLowerFast(parsed.scheme)
+				if scheme.Len() == 0 || !policy.IsSchemeAllowed(scheme) {
+					return .None
+				}
+				return CleanDecodedUrlNoControl(trimmedRaw)
+			}
+			.Err(_) => return .None
+		}
+	}
+	// No scheme present: relative URL or fragment.
+	if !policy.allowRelativeUrls {
+		return .None
+	}
+	CleanDecodedUrlNoControl(trimmedRaw)
+}
+
+/// Parses and emits safe attributes directly from `html[attrStart..attrEnd]` into `out`
+/// with zero intermediate `List[ParsedAttr]` allocation. Returns `true` if a `rel` attr was emitted.
+fun EmitSafeTagAttrs(
+	policy: Policy,
+	tagLower: String,
+	html: String,
+	bs: Slice[U8],
+	attrStart: I64,
+	attrEnd: I64,
+	out: StringBuilder,
+) -> Bool {
+	var relWritten = false
+	var attrCount: I64 = 0
+	var i = attrStart
+	for i < attrEnd && attrCount < MAX_ATTRS_PER_TAG {
+		for i < attrEnd && (IsSpace(bs[i]) || bs[i] == b'/') {
+			i += 1
+		}
+		if i >= attrEnd {
+			break
+		}
+		let nameStart = i
+		for i < attrEnd && IsAttrNameChar(bs[i]) {
+			i += 1
+		}
+		if i == nameStart {
+			i += 1
+			continue
+		}
+		let nameLower = AsciiLowerSlice(html, nameStart, i)
+		for i < attrEnd && IsSpace(bs[i]) {
+			i += 1
+		}
+		var valStart = i
+		var valEnd = i
+		var hasValue = false
+		if i < attrEnd && bs[i] == b'=' {
+			hasValue = true
+			i += 1
+			for i < attrEnd && IsSpace(bs[i]) {
+				i += 1
+			}
+			if i < attrEnd && (bs[i] == b'"' || bs[i] == b'\'') {
+				let q = bs[i]
+				i += 1
+				valStart = i
+				for i < attrEnd && bs[i] != q {
+					i += 1
+				}
+				valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+					valStart + MAX_ATTR_VALUE_BYTES
+				} else {
+					i
+				}
+				if i < attrEnd {
+					i += 1
+				}
+			} else {
+				valStart = i
+				for i < attrEnd && !IsSpace(bs[i]) {
+					i += 1
+				}
+				valEnd = if i - valStart > MAX_ATTR_VALUE_BYTES {
+					valStart + MAX_ATTR_VALUE_BYTES
+				} else {
+					i
+				}
+			}
+		}
+		attrCount += 1
+
+		if !policy.IsAttrAllowed(tagLower, nameLower) {
+			continue
+		}
+		if tagLower == "a" && nameLower == "rel" && policy.forceLinkRel.Len() > 0 {
+			continue
+		}
+		let attrVal = if valEnd > valStart {
+			html.Slice(valStart, valEnd)
+		} else {
+			""
+		}
+		if nameLower == "style" {
+			_ = SanitizeCssStyleInto(attrVal, out, true, true)
+			continue
+		}
+		if IsUrlAttr(nameLower) {
+			if let .Some(safeUrl) = SanitizeUrlAttr(policy, attrVal) {
+				out.AppendByte(b' ')
+				out.Append(nameLower)
+				out.Append("=\"")
+				EscapeTextInto(safeUrl, out)
+				out.AppendByte(b'"')
+			}
+			continue
+		}
+		out.AppendByte(b' ')
+		out.Append(nameLower)
+		if hasValue {
+			out.Append("=\"")
+			EscapeTextInto(DecodeHtmlEntities(attrVal), out)
+			out.AppendByte(b'"')
+		}
+		if nameLower == "rel" {
+			relWritten = true
+		}
+	}
+	relWritten
+}

@@ -373,3 +373,13 @@ fun TestSanitizeIntoAndEscapeTextIntoParityAndAtomicity(t: ^testing.Test) {
 		.Err(e) => t.Fail("rich SanitizeInto failed: " + e.ToString())
 	}
 }
+
+@Test
+fun TestStripWithContentOverridesAllowAndVoidClose(t: ^testing.Test) {
+	var b = PolicyBuilder.New()
+	b.AllowElements(["p", "br", "aside"])
+	b.StripWithContent("aside")
+	let p = b.Build()
+
+	t.Equal(p.Sanitize("<p>a<br></br>b</p><aside>secret<b>x</b></aside>"), "<p>a<br>b</p>")
+}

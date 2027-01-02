@@ -1,0 +1,58 @@
+//! Built-in sanitization policy presets (`StrictPolicy`, `UgcPolicy`, `RichTextPolicy`).
+
+/// Strips all HTML tags and dangerous raw-text blocks, returning escaped plain text.
+pub fun StrictPolicy() -> Policy {
+	let b = PolicyBuilder.New()
+	b.Build()
+}
+
+/// Safe user-generated content policy (comments, forum posts, markdown output).
+/// Forces `rel="noopener noreferrer nofollow"` on all links and disallows inline styles and images.
+pub fun UgcPolicy() -> Policy {
+	var b = PolicyBuilder.New()
+	b.AllowElements([
+		"a", "b", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+		"i", "ins", "li", "ol", "p", "pre", "q", "s", "small", "span", "strong", "sub", "sup", "u",
+		"ul",
+	])
+	b.AllowAttrs(["title", "lang", "dir"])
+	b.AllowAttrsOn("a", ["href", "title", "rel"])
+	b.AllowAttrsOn("blockquote", ["cite"])
+	b.AllowAttrsOn("q", ["cite"])
+	b.AllowAttrsOn("ol", ["start", "reversed"])
+	b.AllowAttrsOn("code", ["class"])
+	b.AllowSchemes(["http", "https", "mailto"])
+	b.AllowRelativeUrls(true)
+	b.AllowSafeStyle(false)
+	b.ForceLinkRel("noopener noreferrer nofollow")
+	b.Build()
+}
+
+/// Safe rich-text editor policy supporting formatting, tables, safe images, and filtered inline CSS.
+pub fun RichTextPolicy() -> Policy {
+	var b = PolicyBuilder.New()
+	b.AllowElements([
+		"a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "col", "colgroup", "dd",
+		"del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
+		"hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small",
+		"span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u",
+		"ul",
+	])
+	b.AllowAttrs(["title", "lang", "dir", "class"])
+	b.AllowAttrsOn("a", ["href", "title", "rel", "target"])
+	b.AllowAttrsOn("img", ["src", "alt", "title", "width", "height"])
+	b.AllowAttrsOn("table", ["summary", "border", "cellpadding", "cellspacing"])
+	b.AllowAttrsOn("th", ["colspan", "rowspan", "scope", "align"])
+	b.AllowAttrsOn("td", ["colspan", "rowspan", "align"])
+	b.AllowAttrsOn("col", ["span", "width"])
+	b.AllowAttrsOn("colgroup", ["span", "width"])
+	b.AllowAttrsOn("blockquote", ["cite"])
+	b.AllowAttrsOn("q", ["cite"])
+	b.AllowAttrsOn("ol", ["start", "reversed"])
+	b.AllowSchemes(["http", "https", "mailto"])
+	b.AllowRelativeUrls(true)
+	b.AllowDataImages(false)
+	b.AllowSafeStyle(true)
+	b.ForceLinkRel("noopener noreferrer nofollow")
+	b.Build()
+}

@@ -66,9 +66,17 @@ pub struct Policy {
 	hasIndex: Bool = false
 	allowedTagMap: Map[String, Bool] = [:]
 	stripTagMap: Map[String, Bool] = [:]
+	tagClassMap: Map[String, U8] = [:]
 	globalAttrMap: Map[String, Bool] = [:]
 	tagAttrMap: Map[String, List[String]] = [:]
 	schemeMap: Map[String, Bool] = [:]
+}
+
+@Inline
+@NoGC
+fun IsBlockedAttrName(low: String) -> Bool {
+	(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') || low == "srcdoc" ||
+		low == "xmlns" || low == "formaction"
 }
 
 fun ListContainsLower(list: List[String], needleLower: String) -> Bool {
@@ -137,12 +145,7 @@ def Policy {
 
 	/// Returns `true` if `attrLower` is permitted on `tagLower`.
 	pub fun IsAttrAllowed(self, tagLower: String, attrLower: String) -> Bool {
-		// Always block event handler attributes regardless of configuration.
-		if attrLower.Len() >= 2 && attrLower.ByteAt(0) == b'o' && attrLower.ByteAt(1) == b'n' {
-			return false
-		}
-		// Never allow srcdoc, xmlns, or formaction injection vectors.
-		if attrLower == "srcdoc" || attrLower == "xmlns" || attrLower == "formaction" {
+		if IsBlockedAttrName(attrLower) {
 			return false
 		}
 		if attrLower == "style" {
@@ -201,6 +204,33 @@ def Policy {
 	pub fun SanitizeInto(self, html: String, sb: StringBuilder) -> Unit ! SanitizeError {
 		SanitizeWithPolicyInto(self, html, sb)
 	}
+
+	/// Fast single-lookup tag classifier for the sanitizer hot loop:
+	/// 0 = disallowed, 1 = allowed non-void, 2 = allowed void,
+	/// 3 = strip non-void HTML, 4 = strip void, 5 = strip foreign (`svg`/`math`).
+	@Inline
+	fun ClassifyTag(self, tagLower: String) -> U8 {
+		if self.hasIndex && self.allowedTags.Len() == self.allowedTagMap.Len() &&
+				self.stripContentTags.Len() == self.stripTagMap.Len() {
+			return match self.tagClassMap.Get(tagLower) {
+				.Some(c) => c
+				.None => 0u8
+			}
+		}
+		if self.ShouldStripContent(tagLower) {
+			if IsVoidElement(tagLower) {
+				return 4u8
+			}
+			if IsForeignSelfClosingTag(tagLower) {
+				return 5u8
+			}
+			return 3u8
+		}
+		if !self.IsTagAllowed(tagLower) {
+			return 0u8
+		}
+		if IsVoidElement(tagLower) { 2u8 } else { 1u8 }
+	}
 }
 
 /// Builder for constructing custom whitelist `Policy` instances.
@@ -253,8 +283,7 @@ def PolicyBuilder {
 		var i = 0
 		for i < attrs.Len() {
 			let low = AsciiLowerFast(attrs[i])
-			if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-					low != "srcdoc" && low != "xmlns" && low != "formaction" {
+			if !IsBlockedAttrName(low) {
 				ListAddUniqueLower(self.globalAttrs, low)
 			}
 			i += 1
@@ -276,29 +305,20 @@ def PolicyBuilder {
 			}
 			i += 1
 		}
-		if foundIdx < 0 {
+		let target = if foundIdx < 0 {
 			let list: List[String] = []
-			var j = 0
-			for j < attrs.Len() {
-				let low = AsciiLowerFast(attrs[j])
-				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-						low != "srcdoc" && low != "xmlns" && low != "formaction" {
-					ListAddUniqueLower(list, low)
-				}
-				j += 1
-			}
 			self.tagAttrs.Push(TagAttrRule{ tag: tagLow; attrs: list })
+			list
 		} else {
-			let rule = self.tagAttrs[foundIdx]
-			var j = 0
-			for j < attrs.Len() {
-				let low = AsciiLowerFast(attrs[j])
-				if !(low.Len() >= 2 && low.ByteAt(0) == b'o' && low.ByteAt(1) == b'n') &&
-						low != "srcdoc" && low != "xmlns" && low != "formaction" {
-					ListAddUniqueLower(rule.attrs, low)
-				}
-				j += 1
+			self.tagAttrs[foundIdx].attrs
+		}
+		var j = 0
+		for j < attrs.Len() {
+			let low = AsciiLowerFast(attrs[j])
+			if !IsBlockedAttrName(low) {
+				ListAddUniqueLower(target, low)
 			}
+			j += 1
 		}
 	}
 
@@ -361,6 +381,26 @@ def PolicyBuilder {
 			tagAttrMap.Set(rule.tag, rule.attrs)
 			i += 1
 		}
+		let tagClassMap = Map[String, U8].WithCapacity((self.allowedTags.Len() + self.stripContentTags.Len()) * 2 + 4)
+		i = 0
+		for i < self.allowedTags.Len() {
+			let tag = self.allowedTags[i]
+			tagClassMap.Set(tag, if IsVoidElement(tag) { 2u8 } else { 1u8 })
+			i += 1
+		}
+		i = 0
+		for i < self.stripContentTags.Len() {
+			let tag = self.stripContentTags[i]
+			let cls: U8 = if IsVoidElement(tag) {
+				4u8
+			} else if IsForeignSelfClosingTag(tag) {
+				5u8
+			} else {
+				3u8
+			}
+			tagClassMap.Set(tag, cls)
+			i += 1
+		}
 		Policy{
 			allowedTags: self.allowedTags
 			stripContentTags: self.stripContentTags
@@ -376,66 +416,10 @@ def PolicyBuilder {
 			hasIndex: true
 			allowedTagMap: BuildStringSet(self.allowedTags)
 			stripTagMap: BuildStringSet(self.stripContentTags)
+			tagClassMap: tagClassMap
 			globalAttrMap: BuildStringSet(self.globalAttrs)
 			tagAttrMap: tagAttrMap
 			schemeMap: BuildStringSet(self.allowedSchemes)
 		}
 	}
-}
-
-/// Strips all HTML tags and dangerous raw-text blocks, returning escaped plain text.
-pub fun StrictPolicy() -> Policy {
-	let b = PolicyBuilder.New()
-	b.Build()
-}
-
-/// Safe user-generated content policy (comments, forum posts, markdown output).
-/// Forces `rel="noopener noreferrer nofollow"` on all links and disallows inline styles and images.
-pub fun UgcPolicy() -> Policy {
-	var b = PolicyBuilder.New()
-	b.AllowElements([
-		"a", "b", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
-		"i", "ins", "li", "ol", "p", "pre", "q", "s", "small", "span", "strong", "sub", "sup", "u",
-		"ul",
-	])
-	b.AllowAttrs(["title", "lang", "dir"])
-	b.AllowAttrsOn("a", ["href", "title", "rel"])
-	b.AllowAttrsOn("blockquote", ["cite"])
-	b.AllowAttrsOn("q", ["cite"])
-	b.AllowAttrsOn("ol", ["start", "reversed"])
-	b.AllowAttrsOn("code", ["class"])
-	b.AllowSchemes(["http", "https", "mailto"])
-	b.AllowRelativeUrls(true)
-	b.AllowSafeStyle(false)
-	b.ForceLinkRel("noopener noreferrer nofollow")
-	b.Build()
-}
-
-/// Safe rich-text editor policy supporting formatting, tables, safe images, and filtered inline CSS.
-pub fun RichTextPolicy() -> Policy {
-	var b = PolicyBuilder.New()
-	b.AllowElements([
-		"a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "col", "colgroup", "dd",
-		"del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
-		"hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small",
-		"span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u",
-		"ul",
-	])
-	b.AllowAttrs(["title", "lang", "dir", "class"])
-	b.AllowAttrsOn("a", ["href", "title", "rel", "target"])
-	b.AllowAttrsOn("img", ["src", "alt", "title", "width", "height"])
-	b.AllowAttrsOn("table", ["summary", "border", "cellpadding", "cellspacing"])
-	b.AllowAttrsOn("th", ["colspan", "rowspan", "scope", "align"])
-	b.AllowAttrsOn("td", ["colspan", "rowspan", "align"])
-	b.AllowAttrsOn("col", ["span", "width"])
-	b.AllowAttrsOn("colgroup", ["span", "width"])
-	b.AllowAttrsOn("blockquote", ["cite"])
-	b.AllowAttrsOn("q", ["cite"])
-	b.AllowAttrsOn("ol", ["start", "reversed"])
-	b.AllowSchemes(["http", "https", "mailto"])
-	b.AllowRelativeUrls(true)
-	b.AllowDataImages(false)
-	b.AllowSafeStyle(true)
-	b.ForceLinkRel("noopener noreferrer nofollow")
-	b.Build()
 }
